@@ -491,6 +491,41 @@ def test_mrange_keeps_documented_102_to_96_wire_quirk_fail_closed() -> None:
     assert protocol.dropped_payload_types == {97: 1}
 
 
+def test_m22401_forwards_observed_pt96_wire_alias_fail_closed() -> None:
+    """M22401 may negotiate H.264 PT 102 while emitting PT 96 on wire."""
+    profile = gateway_profile.get_gateway_profile(
+        gateway_profile.GATEWAY_KIND_M22401
+    ).media_profile
+    assert profile is not None
+    _audio, negotiated_video = mp._negotiate_media(
+        _media_descriptions(), profile
+    )
+    assert negotiated_video.wire_payload_type == 102
+    assert negotiated_video.public_payload_type == 96
+    assert profile.accepted_video_payload_types(102) == frozenset({96, 102})
+
+    forwarded: list[bytes] = []
+    protocol = mp._RTPProtocol(
+        forwarded.append,
+        rewrite_pt=negotiated_video.public_payload_type,
+        on_first_packet=None,
+        label="video",
+        accepted_payload_types=profile.accepted_video_payload_types(
+            negotiated_video.wire_payload_type
+        ),
+    )
+
+    wire_quirk = _rtp_packet(b"\x67\x42\x40\x1e", pt=96)
+    unrelated = _rtp_packet(b"\x67\x42\x40\x1e", seq=2, pt=97)
+    protocol.datagram_received(wire_quirk, ("192.0.2.10", 4002))
+    protocol.datagram_received(unrelated, ("192.0.2.10", 4002))
+
+    assert len(forwarded) == 1
+    assert forwarded[0][1] & 0x7F == negotiated_video.public_payload_type
+    assert mp._rtp_payload(forwarded[0]) == b"\x67\x42\x40\x1e"
+    assert protocol.dropped_payload_types == {97: 1}
+
+
 def test_rtp_protocol_filters_source_before_decrypt_and_callbacks() -> None:
     decrypt_calls: list[bytes] = []
     forwarded: list[bytes] = []

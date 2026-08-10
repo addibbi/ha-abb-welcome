@@ -298,6 +298,10 @@ _M22401_PROFILE = GatewayProfile(
         audio_clock_rate=8000,
         samples_per_packet=80,
         packets_per_second=100,
+        # The M22401-W also advertises H.264 as PT 102 while emitting PT 96
+        # on the wire.  Keep the observed ABB quirk explicit and continue to
+        # reject every unrelated payload type.
+        video_wire_payload_aliases=frozenset({96}),
         gate_until_sps=True,
         request_keyframes_until_sps=True,
     ),

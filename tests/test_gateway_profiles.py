@@ -127,6 +127,7 @@ def test_profiles_declare_pairing_runtime_door_unlock_and_media_adapters() -> No
         audio_clock_rate=8000,
         samples_per_packet=80,
         packets_per_second=100,
+        video_wire_payload_aliases=frozenset({96}),
         gate_until_sps=True,
         request_keyframes_until_sps=True,
     )
@@ -135,7 +136,7 @@ def test_profiles_declare_pairing_runtime_door_unlock_and_media_adapters() -> No
         {96, 102}
     )
     assert m22401.media_profile.accepted_video_payload_types(102) == frozenset(
-        {102}
+        {96, 102}
     )
 
 

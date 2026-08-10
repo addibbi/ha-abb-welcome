@@ -33,15 +33,22 @@ from .const import (
     EVENT_DISCOVERY_CHANGED,
     GO2RTC_RTSP_HOST,
     GO2RTC_RTSP_PORT,
-    SIP_PORT_TLS,
 )
 from .coordinator import ABBWelcomeCoordinator
+from .door_provider import DoorProvider
 from .gateway_profile import (
+    GatewayCapability,
     GatewayProfile,
     get_gateway_profile,
     resolve_gateway_kind,
 )
-from .gateway_runtime import GatewayRuntime, MRangeUnlockAdapter
+from .gateway_runtime import GatewayRuntime
+from .migration import (
+    TARGET_MINOR_VERSION,
+    TARGET_VERSION,
+    MigrationError,
+    migrate_entry_data,
+)
 from .rtsp_proxy import RtspTcpProxy
 from .sip_client import SIPClient
 from .sip_listener import IncomingCall, SipListener
@@ -111,6 +118,25 @@ def _local_ip_for_peer(peer_host: str) -> str:
     finally:
         sock.close()
     return ""
+
+
+def _resolve_gateway_hosts(host: str) -> frozenset[str]:
+    """Resolve the configured gateway name into allowed TCP peer addresses."""
+    host = str(host or "").strip()
+    if not host:
+        return frozenset()
+    resolved = {host}
+    try:
+        for _family, _type, _proto, _canonname, sockaddr in socket.getaddrinfo(
+            host, None, type=socket.SOCK_STREAM
+        ):
+            if sockaddr:
+                resolved.add(str(sockaddr[0]))
+    except OSError:
+        # Fail closed for hostnames that cannot be resolved; literal IPs stay
+        # usable because the configured value itself remains in the set.
+        pass
+    return frozenset(resolved)
 
 
 def _coerce_lan_rtsp_port(value: object) -> int | None:
@@ -312,19 +338,48 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = ABBWelcomeCoordinator(hass, entry)
 
-    sip_client = _build_client(entry)
-    runtime = GatewayRuntime(
+    sip_user = entry.data.get("sip_username")
+    sip_pass = entry.data.get("sip_password")
+    sip_domain = entry.data.get("sip_domain")
+    gw_ip = entry.data.get("gateway_ip")
+    has_sip_credentials = bool(sip_user and sip_pass and sip_domain and gw_ip)
+
+    sip_client = None
+    if (
+        has_sip_credentials
+        and profile.runtime_factory.create_legacy_sip_client
+    ):
+        sip_client = _build_client(entry)
+    runtime: GatewayRuntime = profile.runtime_factory.create(
         profile=profile,
         coordinator=coordinator,
-        unlock_adapter=MRangeUnlockAdapter(),
         sip_client=sip_client,
     )
     entry_data: dict = {
         "runtime": runtime,
-        "sip_client": sip_client,
         "coordinator": coordinator,
         "gateway_profile": profile,
     }
+    if sip_client is not None:
+        entry_data["sip_client"] = sip_client
+
+    allowed_door_sources = frozenset()
+    if profile.door_provider.learn_from_invite:
+        allowed_door_sources = await hass.async_add_executor_job(
+            _resolve_gateway_hosts, str(gw_ip or "")
+        )
+    door_provider: DoorProvider = profile.door_provider.create(
+        hass=hass,
+        entry=entry,
+        coordinator=coordinator,
+        profile=profile,
+        allowed_source_hosts=allowed_door_sources,
+        on_changed=lambda reason, count: _fire_discovery_changed(
+            hass, entry, reason=reason, door_count=count
+        ),
+    )
+    runtime.door_provider = door_provider
+    entry_data["door_provider"] = door_provider
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = entry_data
     set_pickup_allowed(
         hass,
@@ -332,27 +387,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.options.get(CONF_ALLOW_PICKUP, DEFAULT_ALLOW_PICKUP),
     )
 
-    lan_rtsp_host = str(entry.options.get(CONF_LAN_RTSP_HOST, "") or "").strip()
-    if not lan_rtsp_host:
-        lan_rtsp_host = _configured_hass_lan_host(hass)
-    if not lan_rtsp_host:
-        lan_rtsp_host = await hass.async_add_executor_job(
-            _local_ip_for_peer, entry.data.get("gateway_ip", "")
+    if profile.supports(GatewayCapability.VIDEO_STREAM):
+        lan_rtsp_host = str(
+            entry.options.get(CONF_LAN_RTSP_HOST, "") or ""
+        ).strip()
+        if not lan_rtsp_host:
+            lan_rtsp_host = _configured_hass_lan_host(hass)
+        if not lan_rtsp_host:
+            lan_rtsp_host = await hass.async_add_executor_job(
+                _local_ip_for_peer, entry.data.get("gateway_ip", "")
+            )
+        if not lan_rtsp_host:
+            lan_rtsp_host = "<home-assistant-lan-ip>"
+
+        entry_data["lan_rtsp_host"] = lan_rtsp_host
+        rtsp_proxy = await _async_start_rtsp_proxy(hass, entry, entry_data)
+
+        async def _stop_rtsp_proxy(*_args) -> None:
+            await rtsp_proxy.stop()
+
+        entry.async_on_unload(_stop_rtsp_proxy)
+    else:
+        entry_data.update(
+            {
+                "lan_rtsp_host": "",
+                "lan_rtsp_port": None,
+                "lan_rtsp_proxy_running": False,
+                "lan_rtsp_port_changed": False,
+            }
         )
-    if not lan_rtsp_host:
-        lan_rtsp_host = "<home-assistant-lan-ip>"
-
-    entry_data["lan_rtsp_host"] = lan_rtsp_host
-
-    rtsp_proxy = await _async_start_rtsp_proxy(hass, entry, entry_data)
-
-    async def _stop_rtsp_proxy(*_args) -> None:
-        await rtsp_proxy.stop()
-
-    entry.async_on_unload(_stop_rtsp_proxy)
 
     # Initial poll
-    if coordinator.has_certs:
+    if coordinator.has_certs and profile.supports(GatewayCapability.CLOUD_EVENTS):
         await coordinator.async_request_refresh()
 
         # Schedule periodic polling
@@ -367,22 +433,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # credentials are present (config entries from older flows may not have
     # them; in that case we silently skip the listener and the integration
     # still works for outbound unlocks).
-    sip_user = entry.data.get("sip_username")
-    sip_pass = entry.data.get("sip_password")
-    sip_domain = entry.data.get("sip_domain")
-    gw_ip = entry.data.get("gateway_ip")
-    if sip_user and sip_pass and sip_domain and gw_ip:
-        door_names = {
-            str(door.get("station_id", "")).strip(): str(
-                door.get("name") or door.get("station_id") or ""
-            )
-            for door in entry.data.get("doors", []) or []
-            if str(door.get("station_id", "")).strip()
-        }
-
+    if has_sip_credentials and profile.supports(GatewayCapability.REALTIME_RING):
         def _on_ring(call: IncomingCall) -> None:
             station_id = call.caller_user
-            station = door_names.get(station_id, "")
+            door_provider.stage_from_invite(call)
+            station = door_provider.name_for(station_id)
             payload = {
                 "caller_uri": call.caller_uri,
                 "caller_user": call.caller_user,
@@ -396,7 +451,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             sensor = entry_data.get("ringing_sensor")
             if sensor is not None:
                 sensor.trigger_ring(payload)
-            if is_pickup_allowed(hass, entry.entry_id):
+            if profile.supports(
+                GatewayCapability.PICKUP_CONTROL
+            ) and is_pickup_allowed(hass, entry.entry_id):
                 # Auto-arm streaming so the user can answer the ring within
                 # the next minute (clicking the camera or accepting a HomeKit
                 # doorbell notification triggers a stream straight away).
@@ -514,16 +571,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if sensor is not None:
                 sensor.update_state(new_state)
 
+        def _on_call_ended(call_id: str, _reason: str) -> None:
+            door_provider.finish_call(call_id)
+
         listener = SipListener(
             host=gw_ip,
             username=sip_user,
             password=sip_pass,
             domain=sip_domain,
-            port=SIP_PORT_TLS,
-            transport="tls",
+            port=profile.runtime_factory.listener_port,
+            transport=profile.runtime_factory.listener_transport,
             on_ring=_on_ring,
             on_frame=_on_frame,
             on_state_change=_on_state_change,
+            on_call_ended=_on_call_ended,
         )
         entry_data["sip_listener"] = listener
         runtime.sip_listener = listener
@@ -556,7 +617,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         reason=(
             "rtsp_proxy_started"
             if entry_data.get("lan_rtsp_proxy_running")
-            else "rtsp_proxy_failed"
+            else (
+                "rtsp_proxy_failed"
+                if profile.supports(GatewayCapability.VIDEO_STREAM)
+                else "rtsp_proxy_not_supported"
+            )
         ),
         lan_rtsp_host=entry_data.get("lan_rtsp_host", ""),
         lan_rtsp_port=entry_data.get("lan_rtsp_port"),
@@ -716,6 +781,17 @@ async def _async_refresh_doors_for_entry(
     hass: HomeAssistant, entry: ConfigEntry, *, reload_on_change: bool
 ) -> bool:
     """Refresh one config entry's stored door topology from the gateway."""
+    try:
+        profile = get_gateway_profile(resolve_gateway_kind(entry.data))
+    except ValueError as err:
+        _LOGGER.error("[abb] refresh_doors: %s", err)
+        return False
+    if not profile.supports(GatewayCapability.DOOR_REFRESH):
+        _LOGGER.info(
+            "[abb] refresh_doors: this profile has no local admin CGI; "
+            "door topology comes from the pairing ACL only"
+        )
+        return False
     gateway_ip = entry.data.get("gateway_ip")
     admin_password = entry.data.get("gateway_admin_password")
     sip_domain = entry.data.get("sip_domain")
@@ -864,6 +940,22 @@ def _cameras_for_talk_service(hass: HomeAssistant, call: ServiceCall) -> list[ob
     return [deduped[0]]
 
 
+def _service_entry_ids(
+    hass: HomeAssistant, target_entry_id: str | None
+) -> list[str]:
+    """Resolve the config entries an integration service call targets."""
+    entries = hass.data.get(DOMAIN, {})
+    if not entries:
+        raise HomeAssistantError("No ABB Welcome config entries are loaded")
+    if target_entry_id:
+        if target_entry_id not in entries:
+            raise HomeAssistantError(
+                f"No ABB Welcome config entry id={target_entry_id!r}"
+            )
+        return [target_entry_id]
+    return list(entries)
+
+
 @callback
 def _async_register_services(hass: HomeAssistant) -> None:
     """Register integration-wide services. Idempotent — safe to call on every entry setup."""
@@ -872,17 +964,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         async def _export_creds(call: ServiceCall) -> None:
             target_entry_id = call.data.get("entry_id")
             path = call.data.get("path") or "/config/abb_welcome_creds.json"
-
-            entries = hass.data.get(DOMAIN, {})
-            if not entries:
-                raise ValueError("No ABB Welcome config entries are loaded")
-
-            if target_entry_id:
-                if target_entry_id not in entries:
-                    raise ValueError(f"No config entry with id={target_entry_id!r}")
-                entry_ids = [target_entry_id]
-            else:
-                entry_ids = list(entries.keys())
+            entry_ids = _service_entry_ids(hass, target_entry_id)
 
             payload: dict = {"exported_at": _now_iso(), "entries": []}
             for eid in entry_ids:
@@ -925,16 +1007,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
         async def _refresh_doors(call: ServiceCall) -> None:
             target_entry_id = call.data.get("entry_id")
-            entries = hass.data.get(DOMAIN, {})
-            if not entries:
-                raise ValueError("No ABB Welcome config entries are loaded")
-
-            if target_entry_id:
-                if target_entry_id not in entries:
-                    raise ValueError(f"No config entry with id={target_entry_id!r}")
-                entry_ids = [target_entry_id]
-            else:
-                entry_ids = list(entries.keys())
+            entry_ids = _service_entry_ids(hass, target_entry_id)
 
             for eid in entry_ids:
                 entry = hass.config_entries.async_get_entry(eid)
@@ -957,15 +1030,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             target_entry_id = call.data.get("entry_id")
             station_id = str(call.data.get("station_id") or "").strip()
             duration = float(call.data.get("duration") or MANUAL_ARM_SECONDS)
-            entries = hass.data.get(DOMAIN, {})
-            if not entries:
-                raise ValueError("No ABB Welcome config entries are loaded")
-            if target_entry_id:
-                if target_entry_id not in entries:
-                    raise ValueError(f"No config entry with id={target_entry_id!r}")
-                entry_ids = [target_entry_id]
-            else:
-                entry_ids = list(entries.keys())
+            entry_ids = _service_entry_ids(hass, target_entry_id)
             for eid in entry_ids:
                 arm(
                     hass,
@@ -1168,3 +1233,26 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Normalize rankjie, asiersan and earlier local config entries."""
+    minor_version = int(getattr(entry, "minor_version", 1) or 1)
+    if (entry.version, minor_version) == (TARGET_VERSION, TARGET_MINOR_VERSION):
+        return True
+    try:
+        data = migrate_entry_data(
+            entry.data,
+            version=entry.version,
+            minor_version=minor_version,
+        )
+    except MigrationError as err:
+        _LOGGER.error("[abb] config-entry migration refused: %s", err)
+        return False
+    hass.config_entries.async_update_entry(
+        entry,
+        data=data,
+        version=TARGET_VERSION,
+        minor_version=TARGET_MINOR_VERSION,
+    )
+    return True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import logging
 import tempfile
@@ -18,7 +19,11 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import DOMAIN
+from .const import (
+    CONF_PORTAL_URL,
+    DEFAULT_PORTAL_URL,
+    DOMAIN,
+)
 from .text import repair_utf8_mojibake
 
 _LOGGER = logging.getLogger(__name__)
@@ -85,9 +90,16 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
         )
         self._cert_pem: bytes = entry.data.get("certificate_pem", "").encode()
         self._key_pem: bytes = entry.data.get("private_key_pem", "").encode()
-        self._newest_id: str = ""
-        self._data = ABBWelcomeData()
+        self._newest_id: str = str(entry.data.get("newest_event_id") or "")
+        self._gateway_uuid = str(entry.data.get("gateway_uuid") or "")
+        self._own_portal_uuid = str(entry.data.get("own_portal_uuid") or "")
+        self._data = ABBWelcomeData(newest_event_id=self._newest_id)
         self._has_certs = bool(self._cert_pem and self._key_pem)
+        self._portal_url = str(
+            entry.data.get(CONF_PORTAL_URL) or DEFAULT_PORTAL_URL
+        ).rstrip("/")
+        self._failure_count = 0
+        self._retry_not_before = 0.0
         self._station_names = {
             str(door.get("station_id", "")).strip(): str(
                 door.get("name") or door.get("station_id") or ""
@@ -95,6 +107,52 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
             for door in entry.data.get("doors", []) or []
             if str(door.get("station_id", "")).strip()
         }
+
+    def update_doors(self, doors: list[dict[str, Any]]) -> None:
+        """Refresh station labels after topology changes without a reload."""
+        self._station_names = {
+            str(door.get("station_id", "")).strip(): str(
+                door.get("name") or door.get("station_id") or ""
+            )
+            for door in doors
+            if str(door.get("station_id", "")).strip()
+        }
+        data = self.data if self.data is not None else self._data
+        cached = [*data.events]
+        if data.last_event is not None:
+            cached.append(data.last_event)
+        cached.extend(data.latest_screenshots_by_station.values())
+        for event in cached:
+            if event.station_id in self._station_names:
+                event.local_name = self._station_names[event.station_id]
+        if self.data is not None:
+            self.async_set_updated_data(data)
+
+    @staticmethod
+    def _routing_values(value: object) -> set[str]:
+        if isinstance(value, str):
+            return {value} if value else set()
+        if isinstance(value, (list, tuple, set)):
+            return {str(item) for item in value if str(item)}
+        return set()
+
+    def _event_belongs_to_entry(self, event: dict[str, Any]) -> bool:
+        """Reject account-wide events explicitly routed to another entry."""
+        sources = self._routing_values(event.get("source"))
+        destinations = self._routing_values(event.get("destination"))
+        if (
+            sources
+            and self._gateway_uuid
+            and self._gateway_uuid not in sources
+        ):
+            return False
+        if (
+            destinations
+            and self._own_portal_uuid
+            and self._own_portal_uuid not in destinations
+        ):
+            return False
+        return True
 
     @staticmethod
     def _timestamp_seconds(value: str | int | float | None) -> float | None:
@@ -181,6 +239,8 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
         """Synchronous poll — called via async_add_executor_job."""
         if not self._has_certs:
             return self._data
+        if time.monotonic() < self._retry_not_before:
+            return self._data
 
         session, tmps = self._make_session()
         try:
@@ -194,13 +254,15 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
                 params["newer_than_id"] = self._newest_id
 
             resp = session.get(
-                f"{PORTAL_URL}/event", params=params, timeout=15
+                f"{self._portal_url}/event", params=params, timeout=15
             )
             resp.raise_for_status()
             data = resp.json()
             raw_events = data.get("events") or []
 
             if not raw_events:
+                self._failure_count = 0
+                self._retry_not_before = 0.0
                 return self._data
 
             new_events: list[IntercomEvent] = []
@@ -208,6 +270,10 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
             newest_screenshot_id = ""
 
             for evt in raw_events:
+                if not isinstance(evt, dict):
+                    continue
+                if not self._event_belongs_to_entry(evt):
+                    continue
                 etype = (evt.get("type") or "").rsplit(".", 1)[-1]
                 event_id = evt.get("id", "")
                 payload_b64 = evt.get("payload", "")
@@ -241,8 +307,11 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
                                     ie.station_id = ie.local_id.split(
                                         "@", 1
                                     )[0].removeprefix("sip:")
-                    except Exception:
-                        pass
+                    except (binascii.Error, TypeError, ValueError) as err:
+                        _LOGGER.debug(
+                            _LOG + "Event payload could not be decoded (%s)",
+                            type(err).__name__,
+                        )
 
                 if ie.station_id and not ie.local_name:
                     ie.local_name = self._station_names.get(ie.station_id, "")
@@ -268,6 +337,7 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
                 first_id = raw_events[0].get("id", "")
                 if first_id:
                     self._newest_id = first_id
+                    self._data.newest_event_id = first_id
 
             # Prepend new events to existing list (newest first), cap at 200
             self._data.events = new_events + self._data.events
@@ -292,10 +362,19 @@ class ABBWelcomeCoordinator(DataUpdateCoordinator[ABBWelcomeData]):
                 len(new_events),
                 sum(1 for e in new_events if e.image_data),
             )
+            self._failure_count = 0
+            self._retry_not_before = 0.0
             return self._data
 
         except requests.RequestException as err:
-            _LOGGER.warning(_LOG + "Event poll failed: %s", err)
+            self._failure_count += 1
+            delay = min(30 * (2 ** (self._failure_count - 1)), 300)
+            self._retry_not_before = time.monotonic() + delay
+            _LOGGER.warning(
+                _LOG + "Event poll failed (%s); retrying in %ds",
+                type(err).__name__,
+                delay,
+            )
             return self._data
         finally:
             session.close()

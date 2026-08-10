@@ -37,9 +37,9 @@ from .streaming_state import (
     disarm,
     get_state,
     is_pickup_allowed,
+    set_pickup_allowed,
     signal_armed_changed,
     signal_pickup_allowed_changed,
-    set_pickup_allowed,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -59,7 +59,6 @@ async def async_setup_entry(
             ABBAllowPickupSwitch(hass, entry, profile),
         ]
     )
-
 
 class ABBStreamingArmedSwitch(SwitchEntity):
     """Per-gateway switch gating camera streaming."""

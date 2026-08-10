@@ -13,7 +13,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import ABBWelcomeCoordinator
 from .device import gateway_device_info
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayCapability, GatewayProfile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +82,9 @@ class ABBWelcomeScreenshotImage(ImageEntity):
     ) -> None:
         super().__init__(hass)
         self._coordinator = coordinator
+        self._redact_identifiers = profile.supports(
+            GatewayCapability.REDACT_CLOUD_IDENTIFIERS
+        )
         self._image: bytes | None = None
         self._last_event_id = ""
         self._attr_unique_id = f"{gateway_uuid}_latest_screenshot"
@@ -113,21 +116,36 @@ class ABBWelcomeScreenshotImage(ImageEntity):
 
         if ts is not None:
             self._attr_image_last_updated = ts
-            _LOGGER.info(
-                "[abb] Screenshot event %s captured at %s (raw=%r)",
-                self._last_event_id, ts.isoformat(), raw_ts,
-            )
+            if self._redact_identifiers:
+                _LOGGER.info(
+                    "[abb] Screenshot captured at %s",
+                    ts.isoformat(),
+                )
+            else:
+                _LOGGER.info(
+                    "[abb] Screenshot event %s captured at %s (raw=%r)",
+                    self._last_event_id,
+                    ts.isoformat(),
+                    raw_ts,
+                )
         else:
             # No parseable event timestamp — fall back to ``now`` so the
             # frontend cache-buster still fires.  Without this the browser
             # would keep showing the previous image.
             self._attr_image_last_updated = datetime.now(timezone.utc)
-            _LOGGER.warning(
-                "[abb] Screenshot event %s has no parseable timestamp "
-                "(raw=%r) — using current time. Please report this with a "
-                "DEBUG log so the parser can be extended.",
-                self._last_event_id, raw_ts,
-            )
+            if self._redact_identifiers:
+                _LOGGER.warning(
+                    "[abb] Screenshot has no parseable timestamp; using "
+                    "current time"
+                )
+            else:
+                _LOGGER.warning(
+                    "[abb] Screenshot event %s has no parseable timestamp "
+                    "(raw=%r) — using current time. Please report this with "
+                    "a DEBUG log so the parser can be extended.",
+                    self._last_event_id,
+                    raw_ts,
+                )
 
     @callback
     def _handle_update(self) -> None:
@@ -148,7 +166,9 @@ class ABBWelcomeScreenshotImage(ImageEntity):
         chooses to display.
         """
         ts = self._attr_image_last_updated
-        return {
+        attributes = {
             "captured_at": ts.isoformat() if ts else None,
-            "event_id": self._last_event_id or None,
         }
+        if not self._redact_identifiers:
+            attributes["event_id"] = self._last_event_id or None
+        return attributes

@@ -2,13 +2,42 @@
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=rankjie&repository=ha-abb-welcome&category=integration)
 
-Local controls, ring detection, and live intercom streams for ABB Welcome /
-Busch-Jaeger building intercoms backed by an **IP gateway** (system type
-`mrange`).
+Local controls, ring detection, and intercom media for supported ABB Welcome /
+Busch-Jaeger IP gateways and Wi-Fi indoor stations.
 
 This integration is LAN-first. Pairing uses the ABB MyBuildings cloud portal
 once, then unlocks, realtime ring detection, and live video/audio run directly
 against the gateway on your local network.
+
+## Supported hardware
+
+- **ABB Welcome IP Gateway 83341/83342** (system type `mrange`) — full support:
+  realtime ring detection (local SIP), live video/audio streams, talkback, door
+  unlock, cloud event history and ring screenshots. Pairing is fully automatic:
+  the integration approves itself via the gateway's local web admin.
+- **ABB Welcome M22401-W Wi-Fi Indoor Station** — pairing happens entirely in
+  the Home Assistant UI: add the integration, choose *ABB Welcome M22401-W*,
+  enter your MyBuildings credentials and the station's IP, then pick the
+  station from the discovered list. The tested station grants its ACL
+  implicitly; it has no local admin CGI and does not show a touchscreen or app
+  approval prompt.
+  Feature rollout on this hardware is staged and each capability is enabled
+  only after verification: this stage supports cloud event history, doorbell
+  screenshots (30-second cloud polling), and realtime local SIP ring detection.
+  Live media, talkback and door unlock land in subsequent stages.
+  Notes users must know: each setup attempt registers one MyBuildings client —
+  an abandoned setup leaves a client that can only be removed from the ABB
+  Welcome app; the station exposes no admin CGI, so the door list comes
+  from the pairing ACL and safely learns a missing outdoor station after a
+  validated SIP dialog ends (the `refresh_doors` service is a no-op for this
+  hardware); when Home Assistant runs in Docker, use host networking for
+  realtime SIP, because the SIP Contact header advertises the container address
+  otherwise.
+
+The M22401 pairing and missing-door discovery build on protocol observations
+from [asiersan's fork][asiersan-fork] and the discussion in [upstream issue
+#18][issue-18]. The implementation here keeps model behavior behind gateway
+profiles and validates/persists learned stations without a forced reload.
 
 For Apple Home / HomeKit, use the companion
 [ABB HA Doorbell Scrypted plugin][scrypted-bridge]. The Scrypted plugin imports
@@ -50,11 +79,12 @@ doorbell notifications, and two-way audio.
 
 ## Requirements
 
-- An ABB Welcome **IP gateway** reachable on your local network, such as ABB
-  **83342** or another `mrange` IP gateway.
+- A supported ABB Welcome device reachable on your local network: an **83341 /
+  83342 IP Gateway** or an **M22401-W Wi-Fi Indoor Station**.
 - An **ABB-Welcome / Busch-Jaeger MyBuildings** account already linked to that
-  gateway.
-- The gateway **web admin password** used at `https://<gateway-ip>/`.
+  device.
+- For an IP Gateway, the **web admin password** used at
+  `https://<gateway-ip>/`. The M22401-W does not require or expose this field.
 - For Apple Home: a working Scrypted installation and the
   [ABB HA Doorbell Scrypted plugin][scrypted-bridge].
 
@@ -78,9 +108,10 @@ Copy `custom_components/abb_welcome/` into Home Assistant's
 
 ## Home Assistant Setup
 
-Open Settings -> **Devices & Services** -> **Add Integration** -> **ABB Welcome**.
+Open Settings -> **Devices & Services** -> **Add Integration** -> **ABB
+Welcome**, then choose the matching hardware profile.
 
-Fill in:
+For an IP Gateway, fill in:
 
 - MyBuildings portal **username**
 - MyBuildings portal **password**
@@ -104,6 +135,11 @@ The integration then:
    list, and creates HA entities.
 
 A successful pairing typically completes in under 15 seconds.
+
+For an M22401-W, provide the MyBuildings credentials and station IP. Home
+Assistant verifies SIP TLS reachability before registering a cloud client, then
+lets you select the station (or enter its Portal UUID manually), sends the
+connect event, polls the implicit ACL and creates the realtime ring entities.
 
 ## Apple Home / HomeKit
 
@@ -410,6 +446,10 @@ works with **Fast**, you can leave it there for the lowest-latency setup.
 
 - **ABB 83342 IP Gateway**, firmware `ASM04_GW_V6.25_20250513_MP_TIDM365`,
   system type `mrange`, 3 outdoor stations.
+- **ABB M22401-W Wi-Fi Indoor Station**, system type
+  `m22401_wifi_station`, one outdoor station: UI pairing, implicit ACL grant,
+  persistent SIP registration and realtime ring were verified on hardware.
+  Media, talkback and unlock are documented with their respective later stages.
 
 Reports for other models and firmware versions are welcome.
 
@@ -418,3 +458,5 @@ Reports for other models and firmware versions are welcome.
 MIT - see [LICENSE](LICENSE).
 
 [scrypted-bridge]: https://github.com/rankjie/abb-ha-doorbell
+[asiersan-fork]: https://github.com/asiersan/ha-abb-welcome
+[issue-18]: https://github.com/rankjie/ha-abb-welcome/issues/18

@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import ABBWelcomeCoordinator
 from .device import gateway_device_info
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayCapability, GatewayProfile
 from .gateway_runtime import GatewayRuntime
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,19 +49,21 @@ async def async_setup_entry(
 ) -> None:
     """Set up ABB Welcome door buttons from a config entry."""
     data = hass.data[DOMAIN][entry.entry_id]
-    runtime: GatewayRuntime = data["runtime"]
+    runtime: GatewayRuntime | None = data.get("runtime")
     coordinator: ABBWelcomeCoordinator | None = data.get("coordinator")
     gateway_uuid = entry.data.get("gateway_uuid", "unknown")
     profile: GatewayProfile = data["gateway_profile"]
     doors = entry.data.get("doors", [])
 
-    entities: list[ButtonEntity] = [
-        ABBWelcomeDoorButton(
-            runtime, door, gateway_uuid, entry.entry_id, profile
+    entities: list[ButtonEntity] = []
+    if runtime is not None and profile.supports(GatewayCapability.UNLOCK):
+        entities.extend(
+            ABBWelcomeDoorButton(
+                runtime, door, gateway_uuid, entry.entry_id, profile
+            )
+            for door in doors
+            if _door_can_unlock(door)
         )
-        for door in doors
-        if _door_can_unlock(door)
-    ]
     if coordinator is not None and coordinator.has_certs:
         entities.append(
             ABBWelcomeRefreshButton(coordinator, gateway_uuid, profile)

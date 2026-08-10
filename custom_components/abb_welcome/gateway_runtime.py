@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayProfile, UnlockAdapterType
 
 
 class UnlockAdapter(Protocol):
@@ -36,6 +36,35 @@ class MRangeUnlockAdapter:
         )
 
 
+class UnavailableUnlockAdapter:
+    """Fail closed while a profile has no verified unlock strategy."""
+
+    async def async_unlock(
+        self,
+        hass: Any,
+        runtime: GatewayRuntime,
+        door: dict[str, Any],
+    ) -> bool:
+        return False
+
+
+_UNLOCK_ADAPTER_FACTORIES = {
+    UnlockAdapterType.UNAVAILABLE: UnavailableUnlockAdapter,
+    UnlockAdapterType.MRANGE_SIP: MRangeUnlockAdapter,
+}
+
+
+def create_unlock_adapter(profile: GatewayProfile) -> UnlockAdapter:
+    """Build the adapter explicitly selected by ``profile``."""
+    try:
+        factory = _UNLOCK_ADAPTER_FACTORIES[profile.unlock_adapter]
+    except KeyError as err:
+        raise ValueError(
+            f"No unlock adapter registered for {profile.unlock_adapter.value!r}"
+        ) from err
+    return factory()
+
+
 @dataclass(slots=True)
 class GatewayRuntime:
     """Entry-scoped components exposed through one stable contract."""
@@ -46,6 +75,7 @@ class GatewayRuntime:
     sip_client: Any | None = None
     sip_listener: Any | None = None
     intercom_dialer: Any | None = None
+    door_provider: Any | None = None
 
     async def async_unlock(self, hass: Any, door: dict[str, Any]) -> bool:
         """Unlock through the profile-selected strategy."""

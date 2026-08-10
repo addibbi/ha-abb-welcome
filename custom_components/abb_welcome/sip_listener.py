@@ -31,7 +31,7 @@ import uuid
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .intercom_dialer import ParsedSdp, parse_sdp
 
@@ -62,6 +62,7 @@ class IncomingCall:
     to_header: str
     via_header: str
     cseq: str
+    source_host: str
     raw_invite: bytes
     received_at: float
 
@@ -97,15 +98,27 @@ class _AcceptedDialog:
 
 RingCallback = Callable[[IncomingCall], Awaitable[None] | None]
 FrameCallback = Callable[[dict[str, Any]], None]
+CallEndedCallback = Callable[[str, str], None]
+
+_SDES_INLINE_RE = re.compile(r"(?i)(inline:)[A-Za-z0-9+/=_-]+")
+_AUTHORIZATION_LINE_RE = re.compile(
+    r"(?im)^(Authorization|Proxy-Authorization):[^\r\n]*"
+)
+_SENSITIVE_SIP_HEADERS = {"authorization", "proxy-authorization"}
+
+
+def _redact_sip_text(value: str) -> str:
+    """Redact replayable authentication data and SDES key material."""
+    value = _SDES_INLINE_RE.sub(r"\1<redacted>", value)
+    return _AUTHORIZATION_LINE_RE.sub(r"\1: <redacted>", value)
 
 
 def _summarise_frame(frame: "_SipFrame") -> dict[str, Any]:
     """Convert a SIP frame to a JSON-serialisable dict for HA event payloads.
 
-    Lossless on purpose: every header is preserved (multi-valued ones as a
-    list), the full body is included as text (UTF-8 with replacement on
-    non-text), and the complete wire bytes are exposed as ``raw`` so the
-    event subscriber can rebuild the original frame byte-for-byte.
+    Structure and byte counts are preserved for diagnostics, while Digest
+    authorization responses and ``a=crypto inline:`` key material are removed
+    before the event reaches the HA bus or recorder.
     """
     summary: dict[str, Any] = {
         "start_line": frame.start_line,
@@ -126,28 +139,36 @@ def _summarise_frame(frame: "_SipFrame") -> dict[str, Any]:
     seen_case: dict[str, str] = {}
     for key, value in frame.headers:
         canonical = seen_case.setdefault(key.lower(), key)
+        safe_value = (
+            "<redacted>"
+            if key.lower() in _SENSITIVE_SIP_HEADERS
+            else _redact_sip_text(value)
+        )
         if canonical in headers:
             current = headers[canonical]
             if isinstance(current, list):
-                current.append(value)
+                current.append(safe_value)
             else:
-                headers[canonical] = [current, value]
+                headers[canonical] = [current, safe_value]
         else:
-            headers[canonical] = value
+            headers[canonical] = safe_value
     summary["headers"] = headers
 
     body_bytes = frame.body
     if body_bytes:
-        summary["body"] = body_bytes.decode("utf-8", errors="replace")
+        summary["body"] = _redact_sip_text(
+            body_bytes.decode("utf-8", errors="replace")
+        )
         summary["body_bytes"] = len(body_bytes)
     else:
         summary["body"] = ""
         summary["body_bytes"] = 0
 
-    # Full wire bytes — handy when a future bug needs an exact byte-by-byte
-    # reproduction.  Decoded with replacement so the event payload stays
-    # JSON-safe.
-    summary["raw"] = frame.raw.decode("utf-8", errors="replace")
+    # Keep a redacted wire-shaped view. Content-Length and raw_bytes describe
+    # the original frame, so this field is diagnostic rather than replayable.
+    summary["raw"] = _redact_sip_text(
+        frame.raw.decode("utf-8", errors="replace")
+    )
     summary["raw_bytes"] = len(frame.raw)
     return summary
 
@@ -226,6 +247,37 @@ def _cseq_number(value: str) -> int:
         return int(value.split()[0])
     except (IndexError, ValueError):
         return 1
+
+
+def _granted_expires(frame: _SipFrame, requested: int) -> int:
+    """Return the Expires value the registrar actually granted.
+
+    Preference order: the response's ``Expires`` header, then an
+    ``expires=`` parameter on a ``Contact`` header.  Falls back to the
+    requested value when the registrar echoes nothing.
+    """
+    value = _header(frame.headers, "Expires").strip()
+    if value.isdigit():
+        return int(value)
+    for contact in _all_headers(frame.headers, "Contact"):
+        match = re.search(r"[;\s]expires=(\d+)", contact)
+        if match:
+            return int(match.group(1))
+    return requested
+
+
+def _refresh_interval(granted: int) -> float:
+    """Seconds to wait before refreshing a binding granted for ``granted`` s.
+
+    If the registrar grants less than we asked for (Flexisip may), the
+    refresh must happen inside *its* window, or the binding silently dies
+    and ring detection stops while everything looks healthy.
+    """
+    if granted <= 0:
+        return float(max(60, DEFAULT_EXPIRES - REFRESH_MARGIN))
+    if granted > 2 * REFRESH_MARGIN:
+        return float(granted - REFRESH_MARGIN)
+    return max(0.1, granted / 2)
 
 
 def _preferred_payload(
@@ -358,6 +410,7 @@ class SipListener:
         on_ring: RingCallback | None = None,
         on_state_change: Callable[[str], None] | None = None,
         on_frame: FrameCallback | None = None,
+        on_call_ended: CallEndedCallback | None = None,
     ) -> None:
         if transport not in ("tls", "tcp"):
             raise ValueError("transport must be 'tls' or 'tcp'")
@@ -370,6 +423,7 @@ class SipListener:
         self._on_ring = on_ring
         self._on_state_change = on_state_change
         self._on_frame = on_frame
+        self._on_call_ended = on_call_ended
 
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -377,6 +431,7 @@ class SipListener:
         self._writer: asyncio.StreamWriter | None = None
         self._local_ip: str = ""
         self._local_port: int = 0
+        self._peer_host: str = ""
         self._reg_cseq: int = 0
         self._state = "stopped"
         # Map Call-ID -> last INVITE frame so CANCEL can echo the right Vias.
@@ -401,6 +456,7 @@ class SipListener:
         for call_id, frame in list(self._open_invites.items()):
             if now - self._invite_received_at(frame) > 45:
                 self._open_invites.pop(call_id, None)
+                self._notify_call_ended(call_id, "invite_expired")
                 continue
             pending += 1
             if self._frame_station_id(frame) == station_id:
@@ -574,11 +630,16 @@ class SipListener:
         absorb any failure to avoid blocking unload.
         """
         self._stop_event.set()
-        if self._writer is not None and self._state == "registered":
+        if self._task is not None:
             try:
-                await asyncio.wait_for(self._deregister(), timeout=2.0)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("[abb] deregister on stop failed: %s", err)
+                await asyncio.wait_for(self._task, timeout=3.0)
+            except asyncio.TimeoutError:
+                self._task.cancel()
+                try:
+                    await self._task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            self._task = None
         if self._writer is not None:
             try:
                 self._writer.close()
@@ -586,15 +647,9 @@ class SipListener:
             except (OSError, ssl.SSLError):
                 pass
             self._writer = None
+        self._finish_open_invites("listener_stopped")
         for call_id in list(self._accepted_dialogs):
             self._finish_accepted_dialog(call_id, "listener_stopped")
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            self._task = None
         self._set_state("stopped")
 
     # ----- Internal -----
@@ -641,39 +696,55 @@ class SipListener:
         self._writer = writer
         try:
             local_ip, local_port = writer.get_extra_info("sockname")[:2]
+            peer_name = writer.get_extra_info("peername")
+            self._peer_host = str(peer_name[0]) if peer_name else ""
             self._local_ip = local_ip
             self._local_port = local_port
             cseq = 1
-            cseq = await self._do_register(
+            cseq, granted = await self._do_register(
                 reader, writer, local_ip, local_port, cseq, DEFAULT_EXPIRES
             )
             self._reg_cseq = cseq
             self._set_state("registered")
 
-            # Schedule periodic re-REGISTER.
-            refresh_in = max(60, DEFAULT_EXPIRES - REFRESH_MARGIN)
+            # Schedule periodic re-REGISTER inside the *granted* window.
+            refresh_in = _refresh_interval(granted)
             next_refresh = asyncio.get_running_loop().time() + refresh_in
 
-            while not self._stop_event.is_set():
+            while True:
+                if self._stop_event.is_set():
+                    try:
+                        await self._deregister()
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug(
+                            "[abb] deregister on stop failed: %s", err
+                        )
+                    break
                 # Read next frame, but wake up to refresh REGISTER on time.
                 now = asyncio.get_running_loop().time()
                 timeout = max(1.0, next_refresh - now)
                 try:
-                    frame = await asyncio.wait_for(
-                        self._read_frame(reader), timeout=timeout
+                    frame = await self._read_frame_or_stop(
+                        reader, timeout=timeout
                     )
                 except asyncio.TimeoutError:
-                    cseq = await self._do_register(
+                    cseq, granted = await self._do_register(
                         reader, writer, local_ip, local_port, cseq + 1, DEFAULT_EXPIRES
                     )
                     self._reg_cseq = cseq
+                    refresh_in = _refresh_interval(granted)
                     next_refresh = asyncio.get_running_loop().time() + refresh_in
+                    continue
+
+                if frame is None:
                     continue
 
                 await self._dispatch(frame, writer, local_ip, local_port)
         finally:
             self._reader = None
             self._writer = None
+            self._peer_host = ""
+            self._finish_open_invites("listener_disconnected")
             for call_id in list(self._accepted_dialogs):
                 self._finish_accepted_dialog(call_id, "listener_disconnected")
             try:
@@ -695,8 +766,11 @@ class SipListener:
         local_port: int,
         cseq: int,
         expires: int,
-    ) -> int:
-        """Send REGISTER, handle 401 challenge, return last CSeq used."""
+    ) -> tuple[int, int]:
+        """Send REGISTER and answer its digest challenge (401 or 407).
+
+        Returns ``(last_cseq, granted_expires)``.
+        """
         transport = self.transport.upper()
         tparam = self._transport_param()
         reg_uri = f"sip:{self.domain}{tparam}"
@@ -721,11 +795,32 @@ class SipListener:
         ]
         await self._send_request(writer, "REGISTER", reg_uri, base_headers, "")
 
-        frame = await self._read_final_response(reader)
-        if frame.status_code == 401:
-            challenge = _header(frame.headers, "WWW-Authenticate")
+        frame = await self._read_transaction_response(
+            reader,
+            writer,
+            call_id=call_id,
+            cseq=cseq,
+            method="REGISTER",
+            local_ip=local_ip,
+            local_port=local_port,
+        )
+        if frame.status_code in (401, 407):
+            # Flexisip (M22401-W) challenges REGISTER with 407 /
+            # Proxy-Authenticate; the mrange gateway uses 401 /
+            # WWW-Authenticate.  The realm is taken from each challenge and
+            # never cached — Flexisip generates it per client address.
+            if frame.status_code == 407:
+                challenge_name = "Proxy-Authenticate"
+                auth_name = "Proxy-Authorization"
+            else:
+                challenge_name = "WWW-Authenticate"
+                auth_name = "Authorization"
+            challenge = _header(frame.headers, challenge_name)
             if not challenge.lower().startswith("digest"):
-                raise RuntimeError(f"REGISTER 401 without Digest challenge: {challenge!r}")
+                raise RuntimeError(
+                    f"REGISTER {frame.status_code} without Digest challenge: "
+                    f"{challenge!r}"
+                )
             params = _parse_challenge(challenge[len("Digest"):].strip())
             cseq += 1
             auth = _digest_response(
@@ -737,17 +832,32 @@ class SipListener:
                 f"branch={new_branch};rport"
             )
             base_headers[5] = f"CSeq: {cseq} REGISTER"
-            base_headers.append(f"Authorization: {auth}")
+            base_headers.append(f"{auth_name}: {auth}")
             await self._send_request(writer, "REGISTER", reg_uri, base_headers, "")
-            frame = await self._read_final_response(reader)
+            frame = await self._read_transaction_response(
+                reader,
+                writer,
+                call_id=call_id,
+                cseq=cseq,
+                method="REGISTER",
+                local_ip=local_ip,
+                local_port=local_port,
+            )
 
         if frame.status_code != 200:
             raise RuntimeError(f"REGISTER rejected: {frame.start_line}")
+        granted = _granted_expires(frame, expires) if expires > 0 else 0
+        if 0 < granted < expires:
+            _LOGGER.warning(
+                "[abb] registrar granted Expires=%d (requested %d); honoring "
+                "the shorter window",
+                granted, expires,
+            )
         _LOGGER.info(
             "[abb] SIP listener registered as %s on %s:%d (Expires=%d)",
-            self.username, self.host, self.port, expires,
+            self.username, self.host, self.port, granted,
         )
-        return cseq
+        return cseq, granted
 
     async def _deregister(self) -> None:
         """Send a REGISTER with Expires:0 so the gateway drops our binding now.
@@ -809,11 +919,13 @@ class SipListener:
             # 200 OK to the CANCEL itself, then 487 Request Terminated to the
             # original INVITE so the gateway closes the transaction cleanly.
             await self._respond(writer, frame, 200, "OK")
-            invite = self._open_invites.pop(_header(frame.headers, "Call-ID"), None)
+            call_id = _header(frame.headers, "Call-ID")
+            invite = self._open_invites.pop(call_id, None)
             if invite is not None:
                 await self._respond(
                     writer, invite, 487, "Request Terminated", with_to_tag=True
                 )
+                self._notify_call_ended(call_id, "cancelled")
             else:
                 _LOGGER.info(
                     "[abb] CANCEL for non-pending call_id=%s",
@@ -856,6 +968,7 @@ class SipListener:
             to_header=_header(frame.headers, "To"),
             via_header=_header(frame.headers, "Via"),
             cseq=_header(frame.headers, "CSeq"),
+            source_host=self._peer_host,
             raw_invite=frame.raw,
             received_at=time.time(),
         )
@@ -962,6 +1075,7 @@ class SipListener:
         for call_id, frame in list(self._open_invites.items()):
             if now - self._invite_received_at(frame) > 45:
                 self._open_invites.pop(call_id, None)
+                self._notify_call_ended(call_id, "invite_expired")
                 continue
             if self._frame_station_id(frame) == station_id:
                 return self._open_invites.pop(call_id)
@@ -981,6 +1095,21 @@ class SipListener:
             return
         dialog.end_reason = reason
         dialog.ended_event.set()
+        self._notify_call_ended(call_id, reason)
+
+    def _finish_open_invites(self, reason: str) -> None:
+        """Finish every unaccepted INVITE and notify its topology consumer."""
+        for call_id in list(self._open_invites):
+            self._open_invites.pop(call_id, None)
+            self._notify_call_ended(call_id, reason)
+
+    def _notify_call_ended(self, call_id: str, reason: str) -> None:
+        if self._on_call_ended is None:
+            return
+        try:
+            self._on_call_ended(call_id, reason)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("[abb] on_call_ended callback raised: %s", err)
 
     async def _send_request(
         self,
@@ -1034,13 +1163,67 @@ class SipListener:
         setattr(frame, "_received_at", time.time())
         return frame
 
-    async def _read_final_response(self, reader: asyncio.StreamReader) -> "_SipFrame":
+    async def _read_frame_or_stop(
+        self,
+        reader: asyncio.StreamReader,
+        *,
+        timeout: float,
+    ) -> "_SipFrame | None":
+        """Read one frame while allowing ``stop()`` to wake the owner loop."""
+        read_task = asyncio.create_task(self._read_frame(reader))
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {read_task, stop_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if read_task in done:
+                return read_task.result()
+            if stop_task in done:
+                return None
+            raise asyncio.TimeoutError
+        finally:
+            for task in (read_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(read_task, stop_task, return_exceptions=True)
+
+    async def _read_transaction_response(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        call_id: str,
+        cseq: int,
+        method: str,
+        local_ip: str,
+        local_port: int,
+    ) -> "_SipFrame":
+        """Read the correlated final response while servicing SIP requests."""
+        expected_cseq = f"{cseq} {method.upper()}"
         while True:
             frame = await self._read_frame(reader)
-            # Emit every frame, provisional or final, so subscribers see the
-            # full REGISTER round-trip (challenge + retry).
+            if not frame.is_response:
+                await self._dispatch(
+                    frame, writer, local_ip, local_port
+                )
+                continue
             self._emit_frame("in", frame)
-            if frame.is_response and 100 <= (frame.status_code or 0) < 200:
+            if (
+                _header(frame.headers, "Call-ID") != call_id
+                or _header(frame.headers, "CSeq").upper()
+                != expected_cseq.upper()
+            ):
+                _LOGGER.debug(
+                    "[abb] Ignoring unrelated SIP response while waiting for "
+                    "%s (Call-ID=%s CSeq=%s)",
+                    expected_cseq,
+                    _header(frame.headers, "Call-ID"),
+                    _header(frame.headers, "CSeq"),
+                )
+                continue
+            if 100 <= (frame.status_code or 0) < 200:
                 continue
             return frame
 

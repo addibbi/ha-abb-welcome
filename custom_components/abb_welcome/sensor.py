@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,7 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import ABBWelcomeCoordinator
 from .device import gateway_device_info
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayCapability, GatewayProfile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +67,9 @@ class ABBWelcomeLastEventSensor(SensorEntity):
         profile: GatewayProfile,
     ) -> None:
         self._coordinator = coordinator
+        self._redact_identifiers = profile.supports(
+            GatewayCapability.REDACT_CLOUD_IDENTIFIERS
+        )
         self._station_names = {
             str(door.get("station_id", "")).strip(): str(
                 door.get("name") or door.get("station_id") or ""
@@ -110,18 +112,23 @@ class ABBWelcomeLastEventSensor(SensorEntity):
             "station_id": evt.station_id,
             "station": station_name,
             "station_name": station_name,
-            "local_id": evt.local_id,
             "local_name": evt.local_name,
-            "sender": evt.sender,
-            "belongs_to": evt.belongs_to,
             "timestamp": evt.timestamp,
-            "event_id": evt.event_id,
             "has_image": evt.image_data is not None,
             "image_bytes": len(evt.image_data) if evt.image_data else 0,
             "total_events_cached": len(data.events),
         }
-        if evt.payload_text:
-            attrs["payload_text"] = evt.payload_text
+        if not self._redact_identifiers:
+            attrs.update(
+                {
+                    "local_id": evt.local_id,
+                    "sender": evt.sender,
+                    "belongs_to": evt.belongs_to,
+                    "event_id": evt.event_id,
+                }
+            )
+            if evt.payload_text:
+                attrs["payload_text"] = evt.payload_text
         return attrs
 
 

@@ -35,12 +35,13 @@ Flow:
 from __future__ import annotations
 
 import base64
+import binascii
 import configparser
 import hashlib
 import json as _json
 import logging
-import random
 import re
+import secrets
 import tempfile
 import time
 import urllib.parse
@@ -89,19 +90,151 @@ def _log(level: int, msg: str, *args: Any) -> None:
 # ---------------------------------------------------------------------------
 
 _TRUNCATE_LIMIT = 800
-_REDACT_JSON_RE = re.compile(
-    r'("(?:password|securitycode|client-csr)"\s*:\s*)"[^"]*"'
+_SENSITIVE_JSON_KEYS = frozenset(
+    {
+        "abb_password",
+        "abb_username",
+        "address",
+        "belongsTo",
+        "certificate",
+        "certificate_pem",
+        "client-certificate",
+        "client-csr",
+        "client-name",
+        "destination",
+        "event_id",
+        "friendlyname",
+        "gateway_uuid",
+        "id",
+        "local_id",
+        "local_name",
+        "name",
+        "own_portal_uuid",
+        "password",
+        "payload",
+        "portalname",
+        "private_key_pem",
+        "securitycode",
+        "sender",
+        "sid",
+        "sip_password",
+        "sip_username",
+        "source",
+        "username",
+        "uuid",
+    }
 )
-_REDACT_FORM_RE = re.compile(r'(password=)[^&\s]*')
+_SENSITIVE_JSON_KEYS_CASEFOLD = frozenset(
+    key.casefold() for key in _SENSITIVE_JSON_KEYS
+)
+_REDACT_JSON_RE = re.compile(
+    r'("(?:password|securitycode|client-csr|client-certificate|certificate|'
+    r'private_key_pem|certificate_pem|sip_password|sip_username|payload|'
+    r'destination|source|uuid|gateway_uuid|own_portal_uuid|id|event_id|'
+    r'sender|belongsTo|friendlyname|sid|name|username|address|local_id|'
+    r'local_name|portalname)"\s*:\s*)'
+    r'(?:"[^"]*"|\[[^\]]*\]|-?\d+(?:\.\d+)?|true|false|null)',
+    re.IGNORECASE,
+)
+_REDACT_FORM_RE = re.compile(
+    r"((?:password|pwd|securitycode|sid|uuid|destination|source|name|"
+    r"friendlyname|username|address|local_id|id|event_id|sender|belongsTo|"
+    r"payload|client-name)=)[^&\s]*",
+    re.IGNORECASE,
+)
+_PEM_RE = re.compile(
+    r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.DOTALL
+)
+_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w.-])")
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_SIP_URI_RE = re.compile(r"sip:[^@;>\s]+@", re.IGNORECASE)
+_SENSITIVE_HEADERS = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+}
+
+
+def _safe_id(value: str) -> str:
+    """Return a stable, non-reversible label suitable for logs."""
+    if not value:
+        return "(none)"
+    return "sha256:" + hashlib.sha256(value.encode()).hexdigest()[:12]
+
+
+def _redact_headers(headers: Any) -> dict[str, str]:
+    """Return headers with authentication and session material removed."""
+    sanitized: dict[str, str] = {}
+    for key, value in dict(headers or {}).items():
+        if str(key).lower() in _SENSITIVE_HEADERS:
+            sanitized[str(key)] = "***"
+        else:
+            sanitized[str(key)] = _redact_body(str(value))
+    return sanitized
+
+
+def _redact_json_value(value: Any) -> Any:
+    """Recursively redact known-sensitive fields from decoded JSON."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                "***"
+                if str(key).casefold() in _SENSITIVE_JSON_KEYS_CASEFOLD
+                else _redact_json_value(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json_value(item) for item in value]
+    return value
 
 
 def _redact_body(text: str) -> str:
-    """Mask passwords / integrity codes / CSRs in a body string."""
+    """Mask credentials, account identifiers, UUIDs and key material."""
     if not text:
         return text
+    try:
+        decoded = _json.loads(text)
+    except (TypeError, ValueError):
+        pass
+    else:
+        if isinstance(decoded, (dict, list)):
+            text = _json.dumps(
+                _redact_json_value(decoded), ensure_ascii=False
+            )
+    text = _PEM_RE.sub("<PEM REDACTED>", text)
     text = _REDACT_JSON_RE.sub(r'\1"***"', text)
     text = _REDACT_FORM_RE.sub(r'\1***', text)
+    text = _EMAIL_RE.sub("<ACCOUNT REDACTED>", text)
+    text = _UUID_RE.sub("<UUID REDACTED>", text)
+    text = _SIP_URI_RE.sub("sip:<USER REDACTED>@", text)
     return text
+
+
+def _redact_url(value: str) -> str:
+    """Redact query values and identifiers from a diagnostic URL."""
+    parts = urllib.parse.urlsplit(value)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    safe_query = urllib.parse.urlencode(
+        [
+            (
+                key,
+                "***"
+                if key.casefold() in _SENSITIVE_JSON_KEYS_CASEFOLD
+                else _redact_body(item),
+            )
+            for key, item in query
+        ]
+    )
+    return _redact_body(
+        urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, safe_query, "")
+        )
+    )
 
 
 def _truncate(text: str, limit: int = _TRUNCATE_LIMIT) -> str:
@@ -113,10 +246,9 @@ def _truncate(text: str, limit: int = _TRUNCATE_LIMIT) -> str:
 def _http_trace(resp: requests.Response, label: str = "") -> None:
     """Emit a DEBUG-level full request/response trace for ``resp``.
 
-    Logs request method/URL, request headers (Authorization redacted, Cookie
-    intact so session loss is visible), request body (secrets redacted,
-    truncated), then response status, headers (including ``Set-Cookie``),
-    and body (redacted, truncated).  Early-exits cheaply when DEBUG is off.
+    Logs request metadata and aggressively-redacted bodies.  Authentication,
+    cookies, certificates, ACL payloads, UUIDs and account identifiers are
+    never emitted, even at DEBUG level.
     """
     if not _LOGGER.isEnabledFor(logging.DEBUG):
         return
@@ -131,12 +263,9 @@ def _http_trace(resp: requests.Response, label: str = "") -> None:
             body = repr(body)
     body_text = body or ""
 
-    req_headers = dict(req.headers)
-    if "Authorization" in req_headers:
-        scheme = req_headers["Authorization"].split(" ", 1)[0]
-        req_headers["Authorization"] = f"{scheme} ***"
+    req_headers = _redact_headers(req.headers)
 
-    _log(logging.DEBUG, "%s>> %s %s", tag, req.method, req.url)
+    _log(logging.DEBUG, "%s>> %s %s", tag, req.method, _redact_url(req.url))
     _log(logging.DEBUG, "%s>> req headers: %s", tag, req_headers)
     if body_text:
         _log(logging.DEBUG, "%s>> req body: %s",
@@ -144,7 +273,7 @@ def _http_trace(resp: requests.Response, label: str = "") -> None:
 
     _log(logging.DEBUG, "%s<< HTTP %d %s (%d bytes)",
          tag, resp.status_code, resp.reason or "", len(resp.content))
-    _log(logging.DEBUG, "%s<< resp headers: %s", tag, dict(resp.headers))
+    _log(logging.DEBUG, "%s<< resp headers: %s", tag, _redact_headers(resp.headers))
     try:
         resp_text = decode_gateway_text(resp.content)
     except Exception as err:  # noqa: BLE001
@@ -162,7 +291,11 @@ def generate_keypair_and_csr(username: str) -> tuple[bytes, bytes, rsa.RSAPrivat
 
     Returns ``(private_key_pem, csr_pem, private_key_object)``.
     """
-    _log(logging.INFO, "[step 1/8] Generating RSA-2048 keypair + CSR (CN=%s)", username)
+    _log(
+        logging.INFO,
+        "[step 1/8] Generating RSA-2048 keypair + CSR (account=%s)",
+        _safe_id(username),
+    )
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     priv_pem = priv.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -183,7 +316,7 @@ def generate_keypair_and_csr(username: str) -> tuple[bytes, bytes, rsa.RSAPrivat
 def resolve_portal_url(username: str) -> str:
     """Look up the regional portal URL via the GEO service."""
     sha = hashlib.sha256(username.encode()).hexdigest()
-    _log(logging.INFO, "[step 2/8] GEO lookup for username sha256=%s", sha)
+    _log(logging.INFO, "[step 2/8] GEO lookup for account=%s", _safe_id(username))
     try:
         resp = requests.get(
             f"{GEO_URL}/api/config/services",
@@ -218,25 +351,27 @@ def request_certificate(
         "[step 3/8] POST %s (HTTP Digest auth, client-name=%s, client-type=%s)",
         url, client_name, CLIENT_TYPE,
     )
-    resp = requests.post(
-        url,
-        auth=requests.auth.HTTPDigestAuth(username, password),
-        json={
-            "client-csr": csr_b64,
-            "client-name": client_name,
-            "client-type": CLIENT_TYPE,
-        },
-        timeout=DEFAULT_TIMEOUT,
-    )
+    try:
+        resp = requests.post(
+            url,
+            auth=requests.auth.HTTPDigestAuth(username, password),
+            json={
+                "client-csr": csr_b64,
+                "client-name": client_name,
+                "client-type": CLIENT_TYPE,
+            },
+            timeout=DEFAULT_TIMEOUT,
+        )
+    except requests.RequestException as err:
+        raise PortalError(
+            f"Certificate request transport failed ({type(err).__name__})"
+        ) from err
     _http_trace(resp, "cert/request")
     _log(logging.INFO, "Cert response: HTTP %d (%d bytes)", resp.status_code, len(resp.content))
     if resp.status_code == 401:
         raise PortalError("Portal authentication failed (HTTP 401) — check MyBuildings username/password")
     if resp.status_code not in (200, 201):
-        _log(logging.ERROR, "Cert request failed body: %s", resp.text[:500])
-        raise PortalError(
-            f"Certificate request failed: HTTP {resp.status_code} {resp.text[:200]}"
-        )
+        raise PortalError(f"Certificate request failed: HTTP {resp.status_code}")
 
     body = resp.text.strip()
     if body.startswith("-----BEGIN"):
@@ -259,7 +394,7 @@ def derive_identity(cert_pem: bytes, portal_username: str) -> dict[str, str]:
     _log(logging.INFO, "[step 4/8] Deriving identity from certificate")
     cert = x509.load_pem_x509_certificate(cert_pem)
     der = cert.public_bytes(serialization.Encoding.DER)
-    sha1 = hashlib.sha1(der).hexdigest().upper()
+    sha1 = hashlib.sha1(der, usedforsecurity=False).hexdigest().upper()
     gruu = sha1[:5].lower()
 
     own_uuid = ""
@@ -275,9 +410,12 @@ def derive_identity(cert_pem: bytes, portal_username: str) -> dict[str, str]:
         raise PortalError("Could not extract own_portal_uuid from certificate SAN")
 
     sip_username = f"{portal_username}_{gruu}"
-    _log(logging.INFO,
-        "Identity: sip_username=%s gruu=%s own_portal_uuid=%s sha1=%s",
-        sip_username, gruu, own_uuid, sha1[:16] + "...",
+    _log(
+        logging.INFO,
+        "Identity derived (sip_user=%s client=%s cert=%s)",
+        _safe_id(sip_username),
+        _safe_id(own_uuid),
+        _safe_id(sha1),
     )
     return {
         "fingerprint_sha1": sha1,
@@ -294,7 +432,7 @@ def compute_integrity_code(fingerprint_sha1: str, rand: int | None = None) -> tu
     cert DER.  ``rand`` is any integer 0..9999 — picked at random when None.
     """
     if rand is None:
-        rand = random.randint(0, 9999)
+        rand = secrets.randbelow(10000)
     if not 0 <= rand <= 9999:
         raise ValueError("rand must be in 0..9999")
     if len(fingerprint_sha1) != 40:
@@ -302,10 +440,16 @@ def compute_integrity_code(fingerprint_sha1: str, rand: int | None = None) -> tu
 
     decorated = ":".join(fingerprint_sha1[i : i + 2] for i in range(0, 40, 2))
     rand_str = f"{rand:04d}"
-    hhhh = hashlib.md5(f"{rand_str}:{decorated}".encode()).hexdigest().upper()[:4]
+    hhhh = (
+        hashlib.md5(
+            f"{rand_str}:{decorated}".encode(), usedforsecurity=False
+        )
+        .hexdigest()
+        .upper()[:4]
+    )
     eight = f"{rand_str}{hhhh}"
     display = f"{rand_str} {hhhh}"
-    _log(logging.INFO, "[step 5/8] Computed integrity code: %s (gateway will recompute and verify)", display)
+    _log(logging.INFO, "[step 5/8] Computed integrity code (value not logged)")
     return eight, display
 
 
@@ -333,6 +477,122 @@ def _cleanup(paths: list[str]) -> None:
             pass
 
 
+def fetch_events(
+    portal_url: str,
+    cert_pem: bytes,
+    key_pem: bytes,
+    *,
+    event_type: str | None = None,
+    page: int = 1,
+    limit: int = 50,
+    order: str = "desc",
+    newer_than_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch one portal event page using mTLS.
+
+    This deliberately returns the portal envelope without logging payloads.
+    Callers are responsible for filtering source/destination and decoding only
+    the event types they understand.
+    """
+    params: dict[str, Any] = {
+        "pagination_limit": max(1, min(int(limit), 100)),
+        "pagination_page": max(1, int(page)),
+        "order": order,
+    }
+    if event_type:
+        params["type"] = event_type
+    if newer_than_id:
+        params["newer_than_id"] = newer_than_id
+
+    session, temps = _mtls_session(cert_pem, key_pem)
+    try:
+        try:
+            resp = session.get(
+                f"{portal_url}/event",
+                params=params,
+                timeout=DEFAULT_TIMEOUT,
+            )
+        except requests.RequestException as err:
+            raise PortalError(
+                f"Event request transport failed ({type(err).__name__})"
+            ) from err
+        _http_trace(resp, f"events-page-{params['pagination_page']}")
+        if resp.status_code != 200:
+            raise PortalError(f"Event request failed: HTTP {resp.status_code}")
+        try:
+            payload = resp.json() or {}
+        except ValueError as err:
+            raise PortalError("Event response was not valid JSON") from err
+        events = payload.get("events") or []
+        if not isinstance(events, list):
+            raise PortalError("Event response has an invalid events field")
+        return [event for event in events if isinstance(event, dict)]
+    finally:
+        session.close()
+        _cleanup(temps)
+
+
+def latest_acl_cursor(
+    portal_url: str,
+    cert_pem: bytes,
+    key_pem: bytes,
+) -> tuple[str, str]:
+    """Return the newest ACL event id/timestamp before a connect request."""
+    events = fetch_events(
+        portal_url,
+        cert_pem,
+        key_pem,
+        event_type=EVENT_TYPE_ACL_UPDATE,
+        limit=1,
+    )
+    if not events:
+        return "", ""
+    event = events[0]
+    return str(event.get("id") or ""), str(event.get("timestamp") or "")
+
+
+def discover_gateway_candidates(
+    portal_url: str,
+    cert_pem: bytes,
+    key_pem: bytes,
+) -> list[dict[str, str]]:
+    """Return all unique gateway-like entries visible in discovery history."""
+    events = fetch_events(
+        portal_url,
+        cert_pem,
+        key_pem,
+        event_type=EVENT_TYPE_DISCOVERY,
+        limit=20,
+    )
+    candidates: dict[str, dict[str, str]] = {}
+    for event in events:
+        payload_b64 = str(event.get("payload") or "")
+        if not payload_b64:
+            continue
+        try:
+            pad = "=" * (-len(payload_b64) % 4)
+            decoded = base64.b64decode(payload_b64 + pad)
+            entries = _json.loads(decoded)
+        except (ValueError, TypeError, UnicodeDecodeError):
+            continue
+        if not isinstance(entries, dict):
+            continue
+        for candidate_uuid, info in entries.items():
+            if not isinstance(info, dict) or not candidate_uuid:
+                continue
+            candidates.setdefault(
+                str(candidate_uuid),
+                {
+                    "uuid": str(candidate_uuid),
+                    "name": repair_utf8_mojibake(
+                        str(info.get("name") or "ABB Welcome device")
+                    ),
+                    "type": str(info.get("type") or ""),
+                },
+            )
+    return list(candidates.values())
+
+
 def discover_gateway(
     portal_url: str, cert_pem: bytes, key_pem: bytes
 ) -> tuple[str, str]:
@@ -340,47 +600,19 @@ def discover_gateway(
 
     Raises PortalError when no gateway entry is present.
     """
-    session, temps = _mtls_session(cert_pem, key_pem)
-    try:
-        resp = session.get(
-            f"{portal_url}/event",
-            params={
-                "type": EVENT_TYPE_DISCOVERY,
-                "pagination_limit": 1,
-                "pagination_page": 1,
-                "order": "desc",
-            },
-            timeout=DEFAULT_TIMEOUT,
-        )
-        _http_trace(resp, "discovery")
-        resp.raise_for_status()
-        events = (resp.json() or {}).get("events") or []
-        if not events:
-            raise PortalError(
-                "No discovery events visible — the portal account may not be "
-                "linked to any IP gateway yet."
-            )
-        payload_b64 = events[0].get("payload", "")
-        pad = "=" * (-len(payload_b64) % 4)
-        entries: dict[str, dict[str, Any]] = {}
-        try:
-            import json
-            entries = json.loads(base64.b64decode(payload_b64 + pad))
-        except (ValueError, UnicodeDecodeError) as err:
-            raise PortalError(f"Could not decode discovery payload: {err}") from err
-
-        for uid, info in entries.items():
-            if info.get("type") == GATEWAY_CLIENT_TYPE:
-                return uid, repair_utf8_mojibake(
-                    str(info.get("name") or "ABB Welcome Gateway")
-                )
+    candidates = discover_gateway_candidates(portal_url, cert_pem, key_pem)
+    if not candidates:
         raise PortalError(
-            "Discovery event has no gateway entry "
-            f"(type={GATEWAY_CLIENT_TYPE} not found)"
+            "No discovery events visible — the portal account may not be "
+            "linked to any IP gateway yet."
         )
-    finally:
-        session.close()
-        _cleanup(temps)
+    for candidate in candidates:
+        if candidate.get("type") == GATEWAY_CLIENT_TYPE:
+            return candidate["uuid"], candidate["name"]
+    raise PortalError(
+        "Discovery event has no gateway entry "
+        f"(type={GATEWAY_CLIENT_TYPE} not found)"
+    )
 
 
 def send_connect_event(
@@ -390,7 +622,7 @@ def send_connect_event(
     gateway_uuid: str,
     own_uuid: str,
     integrity_code: str,
-) -> None:
+) -> str:
     """POST a welcome.connect event so the gateway shows a pending request.
 
     The integrity code is included for traceability/debug, but the gateway
@@ -404,11 +636,15 @@ def send_connect_event(
         "source": own_uuid,
         "payload": integrity_code,
     }
-    _log(logging.INFO,
-        "[step 6/8] POST %s/event type=%s destination=[%s] source=%s",
-        portal_url, EVENT_TYPE_CONNECT, gateway_uuid, own_uuid,
+    _log(
+        logging.INFO,
+        "[step 6/8] POST %s/event type=%s destination=%s source=%s",
+        portal_url,
+        EVENT_TYPE_CONNECT,
+        _safe_id(gateway_uuid),
+        _safe_id(own_uuid),
     )
-    _log(logging.DEBUG, "Connect event body id=%s timestamp=%s", body["id"], body["timestamp"])
+    _log(logging.DEBUG, "Connect event prepared (identifiers redacted)")
     session, temps = _mtls_session(cert_pem, key_pem)
     try:
         resp = session.post(
@@ -417,13 +653,11 @@ def send_connect_event(
         _http_trace(resp, "connect")
         _log(logging.INFO, "Connect event response: HTTP %d", resp.status_code)
         if resp.status_code not in (200, 201):
-            _log(logging.ERROR, "Connect event failure body: %s", resp.text[:500])
-            raise PortalError(
-                f"Connect event rejected: HTTP {resp.status_code} {resp.text[:200]}"
-            )
+            raise PortalError(f"Connect event rejected: HTTP {resp.status_code}")
     finally:
         session.close()
         _cleanup(temps)
+    return str(body["id"])
 
 
 def poll_acl_update(
@@ -433,53 +667,157 @@ def poll_acl_update(
     own_uuid: str,
     attempts: int = 30,
     interval: float = 3.0,
+    *,
+    baseline_event_id: str = "",
+    baseline_timestamp: str = "",
+    max_pages: int = 20,
+    page_size: int = 50,
 ) -> str | None:
     """Poll until an ACL-update addressed to ``own_uuid`` arrives.
 
     Returns the base64-decoded payload as text, or None on timeout.
     """
     _log(logging.INFO,
-        "[step 8/8] Polling /event?type=%s for own_uuid=%s (max %d attempts, %.1fs interval)",
-        EVENT_TYPE_ACL_UPDATE, own_uuid, attempts, interval,
+        "[step 8/8] Polling /event?type=%s for client=%s (max %d attempts, %.1fs interval)",
+        EVENT_TYPE_ACL_UPDATE, _safe_id(own_uuid), attempts, interval,
     )
-    session, temps = _mtls_session(cert_pem, key_pem)
-    try:
-        for n in range(1, attempts + 1):
+    for n in range(1, attempts + 1):
+        try:
+            event = find_acl_event(
+                portal_url,
+                cert_pem,
+                key_pem,
+                own_uuid,
+                baseline_event_id=baseline_event_id,
+                baseline_timestamp=baseline_timestamp,
+                max_pages=max_pages,
+                page_size=page_size,
+            )
+        except PortalError as err:
+            _log(
+                logging.DEBUG,
+                "Poll attempt %d transport error: %s",
+                n,
+                type(err).__name__,
+            )
+            event = None
+        if event is not None:
+            payload_b64 = str(event.get("payload") or "")
             try:
-                resp = session.get(
-                    f"{portal_url}/event",
-                    params={
-                        "type": EVENT_TYPE_ACL_UPDATE,
-                        "order": "desc",
-                        "pagination_limit": 5,
-                        "pagination_page": 1,
-                    },
-                    timeout=DEFAULT_TIMEOUT,
-                )
-                _http_trace(resp, f"acl-poll[{n}]")
-                resp.raise_for_status()
-                events = (resp.json() or {}).get("events") or []
-            except (requests.RequestException, ValueError) as err:
-                _log(logging.DEBUG, "Poll attempt %d transport error: %s", n, err)
-                events = []
-            _log(logging.DEBUG, "Poll attempt %d: %d events visible", n, len(events))
-            for evt in events:
-                dest = evt.get("destination") or []
-                if own_uuid in dest:
-                    payload_b64 = evt.get("payload", "")
-                    pad = "=" * (-len(payload_b64) % 4)
-                    raw = base64.b64decode(payload_b64 + pad)
-                    _log(logging.INFO,
-                        "ACL-update arrived (event id=%s, %d-byte payload) on attempt %d",
-                        evt.get("id"), len(raw), n,
-                    )
-                    return decode_gateway_text(raw)
+                pad = "=" * (-len(payload_b64) % 4)
+                raw = base64.b64decode(payload_b64 + pad, validate=True)
+            except (ValueError, TypeError, binascii.Error) as err:
+                raise PortalError("ACL event payload is not valid base64") from err
+            _log(
+                logging.INFO,
+                "ACL-update arrived (%d-byte payload) on attempt %d",
+                len(raw),
+                n,
+            )
+            return decode_gateway_text(raw)
+        if n < attempts:
             time.sleep(interval)
-        _log(logging.WARNING, "ACL-update polling timed out after %d attempts", attempts)
-        return None
-    finally:
-        session.close()
-        _cleanup(temps)
+    _log(logging.WARNING, "ACL-update polling timed out after %d attempts", attempts)
+    return None
+
+
+def _event_timestamp_seconds(value: str) -> float:
+    """Parse an ISO-8601 portal timestamp; 0.0 when absent or unparseable."""
+    text = value.strip()
+    if not text:
+        return 0.0
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _event_is_after_baseline(
+    event: dict[str, Any],
+    baseline_event_id: str,
+    baseline_timestamp: str,
+) -> bool:
+    """Return whether ``event`` happened after the recorded baseline cursor."""
+    event_id = str(event.get("id") or "")
+    if baseline_event_id and event_id == baseline_event_id:
+        return False
+    baseline = _event_timestamp_seconds(baseline_timestamp)
+    observed = _event_timestamp_seconds(str(event.get("timestamp") or ""))
+    return not baseline or not observed or observed >= baseline
+
+
+def find_acl_event(
+    portal_url: str,
+    cert_pem: bytes,
+    key_pem: bytes,
+    own_uuid: str,
+    *,
+    baseline_event_id: str = "",
+    baseline_timestamp: str = "",
+    max_pages: int = 20,
+    page_size: int = 50,
+) -> dict[str, Any] | None:
+    """Find the first post-baseline ACL-update addressed to this exact client.
+
+    Unlike :func:`poll_acl_update` (which only inspects the newest five
+    events), this walks the paginated ACL history and filters on the event's
+    ``destination`` — robust on busy accounts where other clients' ACL
+    pushes interleave with ours.
+    """
+    for page in range(1, max_pages + 1):
+        events = fetch_events(
+            portal_url,
+            cert_pem,
+            key_pem,
+            event_type=EVENT_TYPE_ACL_UPDATE,
+            page=page,
+            limit=page_size,
+        )
+        if not events:
+            break
+        reached_baseline = False
+        for event in events:
+            if (
+                baseline_event_id
+                and str(event.get("id") or "") == baseline_event_id
+            ):
+                reached_baseline = True
+                break
+            if not _event_is_after_baseline(
+                event, baseline_event_id, baseline_timestamp
+            ):
+                reached_baseline = True
+                break
+            destinations = event.get("destination") or []
+            if isinstance(destinations, str):
+                destinations = [destinations]
+            if own_uuid in destinations:
+                return event
+        if reached_baseline or len(events) < page_size:
+            break
+    return None
+
+
+def decode_acl_event(
+    event: dict[str, Any], private_key_pem: bytes
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Decode one raw ACL-update event envelope into SIP config and doors."""
+    payload_b64 = str(event.get("payload") or "")
+    if not payload_b64:
+        raise PortalError("ACL event has no payload")
+    try:
+        padding_chars = "=" * (-len(payload_b64) % 4)
+        payload = base64.b64decode(payload_b64 + padding_chars).decode(
+            "utf-8", "replace"
+        )
+    except (ValueError, TypeError) as err:
+        raise PortalError("ACL payload is not valid base64") from err
+    return parse_acl_update(payload, private_key_pem)
 
 
 def parse_acl_update(
@@ -542,12 +880,10 @@ def parse_acl_update(
                 door["can_unlock"] = False
         doors.append(door)
 
-    _log(logging.INFO, "ACL-update parsed: sip_domain=%s, %d door(s)", sip_domain, len(doors))
-    for d in doors:
-        _log(logging.DEBUG, "  door: %s -> %s", d["name"], d["address"])
+    _log(logging.INFO, "ACL-update parsed: %d door(s)", len(doors))
 
-    if not sip_domain or not doors:
-        raise PortalError("ACL-update payload missing network domain or doors")
+    if not sip_password or not sip_domain:
+        raise PortalError("ACL-update payload missing SIP credentials")
     return sip_password, sip_domain, doors
 
 
@@ -619,7 +955,6 @@ def _gw_post(
     mismatch).  Self-signed gateway certs mean verification stays disabled.
     """
     last_status = 0
-    last_text = ""
     last_parsed: dict = {}
     op_label = body.get("op", "?")
 
@@ -640,8 +975,7 @@ def _gw_post(
         _http_trace(resp, f"gw{path}?op={op_label}[{variant}]")
         if resp.status_code != 200:
             raise GatewayAdminError(
-                f"{path} returned HTTP {resp.status_code}: "
-                f"{decode_gateway_text(resp.content)[:200]}"
+                f"{path} returned HTTP {resp.status_code}"
             )
 
         text = decode_gateway_text(resp.content).strip()
@@ -654,7 +988,7 @@ def _gw_post(
                 # Some endpoints return a bare scalar like "1" or "FALSE".
                 parsed = {"_raw": text}
 
-        last_status, last_text, last_parsed = resp.status_code, text, parsed
+        last_status, last_parsed = resp.status_code, parsed
 
         if parsed:
             if variant != "json-literal":
@@ -674,10 +1008,10 @@ def _gw_post(
 
     _log(logging.WARNING,
         "Gateway %s op=%s returned empty body with all encodings tried "
-        "(last HTTP %d, body=%r). Likely cause: session not authenticated "
+        "(last HTTP %d; response body redacted). Likely cause: session not authenticated "
         "(no auth cookie) — enable DEBUG on custom_components.abb_welcome.portal "
         "to inspect Set-Cookie from /cgi-bin/checklogin.cgi.",
-        path, op_label, last_status, last_text,
+        path, op_label, last_status,
     )
     return last_parsed
 
@@ -688,8 +1022,8 @@ def _gateway_login(
     """Authenticate to the gateway web admin and return the live session."""
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     _log(logging.INFO,
-        "Logging into gateway https://%s/cgi-bin/checklogin.cgi as %s",
-        gateway_ip, admin_username,
+        "Logging into gateway https://%s/cgi-bin/checklogin.cgi",
+        gateway_ip,
     )
     session = requests.Session()
     resp = session.post(
@@ -744,13 +1078,11 @@ def gateway_local_info(
     session = _gateway_login(gateway_ip, admin_username, admin_password)
     try:
         info = _gw_post(session, gateway_ip, "/cgi-bin/portalclient.cgi", {"op": "6"})
-        _log(logging.INFO, "Gateway op=6 returned: %s", info)
+        _log(logging.INFO, "Gateway op=6 returned portal metadata (identifiers redacted)")
         if isinstance(info.get("portalname"), str):
             info = {**info, "portalname": repair_utf8_mojibake(info["portalname"])}
         if "uuid" not in info:
-            raise GatewayAdminError(
-                f"Gateway op=6 response missing uuid: {info!r}"
-            )
+            raise GatewayAdminError("Gateway op=6 response is missing its UUID")
         return info
     finally:
         session.close()
@@ -776,7 +1108,11 @@ def gateway_authorize(
     if permissions:
         perms.update(permissions)
 
-    _log(logging.INFO, "[step 7/8] Auto-approving pairing on gateway as friendlyname=%s", client_name)
+    _log(
+        logging.INFO,
+        "[step 7/8] Auto-approving pairing on gateway "
+        "(client identifier redacted)",
+    )
     session = _gateway_login(gateway_ip, admin_username, admin_password)
     try:
         time.sleep(request_pause)
@@ -785,10 +1121,7 @@ def gateway_authorize(
         _log(logging.INFO, "Listing apps via op=10 to find pending entry")
         listing = _gw_post(session, gateway_ip, "/cgi-bin/portalclient.cgi", {"op": "10"})
         apps = listing.get("apps") or []
-        _log(logging.DEBUG, "Gateway lists %d apps", len(apps))
-        for app in apps:
-            _log(logging.DEBUG, "  app: sid=%s friendlyname=%s state=%s uuid=%s",
-                 app.get("sid"), app.get("friendlyname"), app.get("state"), app.get("uuid"))
+        _log(logging.DEBUG, "Gateway lists %d apps (details redacted)", len(apps))
         sid = ""
         for app in apps:
             if app.get("friendlyname") == client_name and app.get("state") == "unpaired":
@@ -796,15 +1129,15 @@ def gateway_authorize(
                 break
         if not sid:
             raise GatewayAdminError(
-                f"No pending app named {client_name!r} on the gateway "
+                "No matching pending app was found on the gateway "
                 "(connect event may not have arrived yet — try again)"
             )
-        _log(logging.INFO, "Found pending app: sid=%s friendlyname=%s", sid, client_name)
+        _log(logging.INFO, "Found the matching pending app (identifiers redacted)")
         time.sleep(request_pause)
 
         # 3. Save permissions for the pending entry (op=2).
         perms_body = {"op": "2", "sid": sid, "state": "unpaired", **perms}
-        _log(logging.INFO, "Setting permissions via op=2 for sid=%s: %s", sid, perms)
+        _log(logging.INFO, "Setting permissions via op=2: %s", perms)
         perms_result = _gw_post(
             session, gateway_ip, "/cgi-bin/portalclient.cgi", perms_body
         )
@@ -816,7 +1149,7 @@ def gateway_authorize(
         time.sleep(request_pause)
 
         # 4. Submit the integrity code (op=3).
-        _log(logging.INFO, "Submitting integrity code via op=3 for sid=%s", sid)
+        _log(logging.INFO, "Submitting integrity code via op=3")
         code_body = {"op": "3", "sid": sid, "securitycode": integrity_code}
         code_result = _gw_post(
             session, gateway_ip, "/cgi-bin/portalclient.cgi", code_body
@@ -826,7 +1159,7 @@ def gateway_authorize(
             raise GatewayAdminError(
                 f"Integrity code rejected: gateway returned {code_result!r}"
             )
-        _log(logging.INFO, "Gateway accepted integrity code; sid=%s now paired", sid)
+        _log(logging.INFO, "Gateway accepted integrity code; app is now paired")
         return sid
     finally:
         session.close()

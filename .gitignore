@@ -4,4 +4,15 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+.venv/
 scrypted/
+
+# M22401 pairing material and packet-capture artifacts. Never commit these.
+.local/
+.state/
+captures/
+*.pem
+*.p12
+*.pfx
+ha-import.json
+state.json

@@ -2,7 +2,14 @@
   "config": {
     "step": {
       "user": {
-        "title": "ABB Welcome",
+        "title": "Choose ABB Welcome hardware",
+        "menu_options": {
+          "mrange": "ABB Welcome IP Gateway 83341/83342",
+          "m22401": "ABB Welcome M22401-W Wi-Fi Indoor Station"
+        }
+      },
+      "mrange": {
+        "title": "ABB Welcome IP Gateway",
         "description": "Pair this Home Assistant instance with your ABB Welcome IP gateway.\n\nRequired fields:\n• MyBuildings portal username and password (same as the official ABB Welcome mobile app).\n• Gateway local IP address.\n• Gateway web admin password (the one used at https://gateway-ip/).\n\nOptional:\n• Gateway Portal UUID — only fill this in if the automatic setup fails (some firmware versions have a broken portal-client endpoint). You can find this value in the gateway web admin under the Portal page (label “Portal Client UUID”), or in the ABB Welcome mobile app settings. Leave blank otherwise.\n\nAfter you submit, the integration finishes pairing automatically — no need to open the gateway web admin yourself.",
         "data": {
           "abb_username": "Portal Username",
@@ -11,6 +18,34 @@
           "gateway_password": "Gateway Admin Password",
           "gateway_uuid_override": "Gateway Portal UUID (optional)"
         }
+      },
+      "m22401": {
+        "title": "ABB Welcome M22401-W",
+        "description": "Pair this Home Assistant instance with your M22401-W Wi-Fi Indoor Station through the MyBuildings portal.\n\nRequired fields:\n• MyBuildings portal username and password (same as the official ABB Welcome mobile app).\n• Indoor station local IP address (the panel must be reachable on TLS port 5061 from Home Assistant).\n\nOptional:\n• Device Portal UUID — only fill this in if the automatic device discovery does not list your station. Leave blank otherwise.\n\nEach setup attempt registers a new MyBuildings client for this Home Assistant instance. If you abort later, remove the unused client from the ABB Welcome app (Settings → Manage devices).",
+        "data": {
+          "abb_username": "Portal Username",
+          "abb_password": "Portal Password",
+          "gateway_ip": "Indoor station IP Address",
+          "gateway_uuid_override": "Device Portal UUID (optional)"
+        }
+      },
+      "m22401_select_device": {
+        "title": "Select your indoor station",
+        "description": "These devices are visible to your MyBuildings account. Pick the M22401-W you are pairing with.",
+        "data": {
+          "gateway_uuid": "Device"
+        }
+      },
+      "m22401_manual_uuid": {
+        "title": "Enter the device UUID",
+        "description": "Automatic discovery did not return any device for this account. Enter the station's Portal UUID manually — you can find it in the ABB Welcome app under the device settings. The pairing client registered in the previous step is reused, so retrying here does not consume another MyBuildings client slot.",
+        "data": {
+          "gateway_uuid": "Device Portal UUID"
+        }
+      },
+      "m22401_authorize": {
+        "title": "Finalize automatic pairing",
+        "description": "The M22401 grants its configuration automatically; Home Assistant will continue polling the existing pairing request without requiring approval in the app or on the station."
       },
       "manual_authorize": {
         "title": "Approve pairing on the gateway",
@@ -31,6 +66,8 @@
       "gateway_admin_failed": "Talking to the gateway admin CGI failed — see the Home Assistant log.",
       "gateway_op6_failed": "Could not read the gateway's portal UUID. Some firmware versions have a broken portal-client endpoint. Fill in the optional 'Gateway Portal UUID' field and try again.",
       "invalid_uuid": "Gateway Portal UUID must look like 8d24f178-9c41-4aed-97e1-6008bb6aef82 (8-4-4-4-12 hex). Leave blank to auto-detect.",
+      "cannot_connect_sip": "Cannot reach the indoor station on TLS port 5061. Check the IP address and that Home Assistant is on the same network as the station.",
+      "discovery_failed": "Reading the device list from the MyBuildings portal failed — see the Home Assistant log. You can enter the device UUID manually below.",
       "unknown": "Unexpected error — see the Home Assistant log."
     },
     "abort": {

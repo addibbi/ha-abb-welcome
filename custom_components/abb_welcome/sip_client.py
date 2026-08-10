@@ -10,8 +10,6 @@ body.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 import hashlib
 import logging
 import re
@@ -20,6 +18,8 @@ import ssl
 import time
 import uuid
 import warnings
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -336,22 +336,31 @@ def _register_client(
     stream.sock.sendall(_sip_request("REGISTER", reg_uri, headers))
     response = stream.recv_final_response()
 
-    raw_headers = "\r\n".join(
-        [response.start_line, *(f"{k}: {v}" for k, v in response.headers)]
-    )
-    challenge = re.search(
-        r"WWW-Authenticate:\s*Digest\s+(.*?)(?:\r\n(?!\s)|$)",
-        raw_headers,
-        re.DOTALL,
-    )
-    if challenge:
+    if response.status_code() in (401, 407):
+        # 407/Proxy-Authenticate (Flexisip on the M22401-W) or
+        # 401/WWW-Authenticate (mrange gateway) — same digest, different
+        # header pair.  Mirrors _maybe_auth_resend below.
+        raw_headers = "\r\n".join(
+            [response.start_line, *(f"{k}: {v}" for k, v in response.headers)]
+        )
+        if response.status_code() == 407:
+            challenge_re = r"Proxy-Authenticate:\s*Digest\s+(.*?)(?:\r\n(?!\s)|$)"
+            auth_name = "Proxy-Authorization"
+        else:
+            challenge_re = r"WWW-Authenticate:\s*Digest\s+(.*?)(?:\r\n(?!\s)|$)"
+            auth_name = "Authorization"
+        challenge = re.search(challenge_re, raw_headers, re.DOTALL)
+        if not challenge:
+            raise RuntimeError(
+                f"REGISTER {response.status_code()} without auth challenge"
+            )
         auth = _digest_auth(
             sip_user,
             sip_pass,
             "REGISTER",
             reg_uri,
             challenge.group(1),
-            "Authorization",
+            auth_name,
         )
         headers[0] = (
             f"Via: SIP/2.0/{transport} {local_ip}:{local_port};"

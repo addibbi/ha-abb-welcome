@@ -1,8 +1,8 @@
 """Behavior contract for gateway profiles introduced by the PR1 refactor.
 
 The module is loaded directly so these focused unit tests do not require a
-Home Assistant installation.  PR1 intentionally contains only the existing
-MRANGE profile; device-specific adapters are added by later PRs.
+Home Assistant installation. PR2 adds the M22401 profile without weakening
+the behavior-preserving MRANGE contract introduced in PR1.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ sys.modules["abb_gateway_profile"] = gateway_profile
 _spec.loader.exec_module(gateway_profile)
 
 MRANGE_KIND = "mrange_ip_gateway"
+M22401_KIND = "m22401_wifi_station"
 
 
 def test_registry_exposes_the_behavior_preserving_mrange_profile() -> None:
@@ -51,6 +52,70 @@ def test_mrange_capabilities_are_nonempty_typed_and_immutable() -> None:
         for capability in profile.capabilities
     )
     assert not hasattr(profile.capabilities, "add")
+
+
+def test_m22401_profile_exposes_only_verified_pr2_runtime_capabilities() -> None:
+    profile = gateway_profile.get_gateway_profile(M22401_KIND)
+
+    assert profile.name == "ABB Welcome M22401-W"
+    assert profile.manufacturer == "ABB / Busch-Jaeger"
+    assert profile.model == "M22401-W Wi-Fi Indoor Station"
+    assert profile.config_step == "m22401"
+    assert profile.capabilities == frozenset(
+        {
+            gateway_profile.GatewayCapability.PORTAL_PAIRING,
+            gateway_profile.GatewayCapability.CLOUD_EVENTS,
+            gateway_profile.GatewayCapability.CLOUD_SCREENSHOTS,
+            gateway_profile.GatewayCapability.REDACT_CLOUD_IDENTIFIERS,
+            gateway_profile.GatewayCapability.REALTIME_RING,
+            gateway_profile.GatewayCapability.INVITE_DOOR_DISCOVERY,
+        }
+    )
+    assert profile.platforms == (
+        "binary_sensor",
+        "button",
+        "image",
+        "event",
+        "sensor",
+    )
+
+
+def test_config_flow_presentation_order_comes_from_the_registry() -> None:
+    assert [
+        (profile.kind, profile.config_step)
+        for profile in gateway_profile.iter_gateway_profiles()
+    ] == [(MRANGE_KIND, "mrange"), (M22401_KIND, "m22401")]
+
+
+def test_profiles_declare_pairing_runtime_door_unlock_and_media_adapters() -> None:
+    mrange = gateway_profile.get_gateway_profile(MRANGE_KIND)
+    m22401 = gateway_profile.get_gateway_profile(M22401_KIND)
+
+    assert isinstance(mrange.pairing_adapter, gateway_profile.PairingAdapter)
+    assert isinstance(
+        mrange.runtime_factory, gateway_profile.GatewayRuntimeFactory
+    )
+    assert isinstance(
+        mrange.door_provider, gateway_profile.DoorProviderFactory
+    )
+    assert mrange.unlock_adapter is gateway_profile.UnlockAdapterType.MRANGE_SIP
+    assert mrange.media_profile == gateway_profile.MediaProfile(
+        key="mrange_h264_pcma",
+        audio_clock_rate=8000,
+        samples_per_packet=160,
+        packets_per_second=50,
+    )
+
+    assert m22401.pairing_adapter.key == "m22401_portal"
+    assert m22401.pairing_adapter.implicit_acl
+    assert m22401.pairing_adapter.allows_empty_acl_doors
+    assert m22401.door_provider.learn_from_invite
+    assert not m22401.runtime_factory.create_legacy_sip_client
+    assert (
+        m22401.unlock_adapter
+        is gateway_profile.UnlockAdapterType.UNAVAILABLE
+    )
+    assert m22401.media_profile is None
 
 
 def test_supports_matches_capability_membership() -> None:

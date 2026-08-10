@@ -16,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import ABBWelcomeCoordinator
 from .device import gateway_device_info
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayCapability, GatewayProfile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,6 +69,9 @@ class ABBWelcomeEventEntity(EventEntity):
         profile: GatewayProfile,
     ) -> None:
         self._coordinator = coordinator
+        self._redact_identifiers = profile.supports(
+            GatewayCapability.REDACT_CLOUD_IDENTIFIERS
+        )
         self._station_names = {
             str(door.get("station_id", "")).strip(): str(
                 door.get("name") or door.get("station_id") or ""
@@ -81,6 +84,8 @@ class ABBWelcomeEventEntity(EventEntity):
         self._last_seen_id = ""
 
     async def async_added_to_hass(self) -> None:
+        if self._coordinator.data:
+            self._last_seen_id = self._coordinator.data.newest_event_id
         self._coordinator.async_add_listener(self._handle_update)
 
     @callback
@@ -98,22 +103,25 @@ class ABBWelcomeEventEntity(EventEntity):
             station = evt.local_name or self._station_names.get(evt.station_id, "")
             label = evt.event_type.replace("-", " ").title()
 
-            self._trigger_event(
-                evt.event_type,
-                {
-                    "event_type": evt.event_type,
-                    "event_label": label,
-                    "station": station,
-                    "station_name": station,
-                    "station_id": evt.station_id,
-                    "local_id": evt.local_id,
-                    "local_name": evt.local_name,
-                    "sender": evt.sender,
-                    "belongs_to": evt.belongs_to,
-                    "timestamp": evt.timestamp,
-                    "event_id": evt.event_id,
-                },
-            )
+            event_data = {
+                "event_type": evt.event_type,
+                "event_label": label,
+                "station": station,
+                "station_name": station,
+                "station_id": evt.station_id,
+                "local_name": evt.local_name,
+                "timestamp": evt.timestamp,
+            }
+            if not self._redact_identifiers:
+                event_data.update(
+                    {
+                        "local_id": evt.local_id,
+                        "sender": evt.sender,
+                        "belongs_to": evt.belongs_to,
+                        "event_id": evt.event_id,
+                    }
+                )
+            self._trigger_event(evt.event_type, event_data)
 
         if data.events:
             self._last_seen_id = data.events[0].event_id

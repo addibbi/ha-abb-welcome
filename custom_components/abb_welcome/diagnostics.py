@@ -12,10 +12,18 @@ from .const import DOMAIN
 REDACT = "**REDACTED**"
 
 SENSITIVE_KEYS = {
+    "abb_username",
     "sip_password",
+    "sip_username",
+    "sip_domain",
     "gateway_admin_password",
+    "gateway_uuid",
+    "own_portal_uuid",
+    "client_name",
     "private_key_pem",
+    "certificate_pem",
     "abb_password",
+    "doors",
 }
 
 
@@ -26,8 +34,11 @@ def _redact(data: dict, depth: int = 0) -> dict:
             out[k] = REDACT
         elif isinstance(v, dict) and depth < 3:
             out[k] = _redact(v, depth + 1)
-        elif isinstance(v, list):
-            out[k] = v
+        elif isinstance(v, list) and depth < 3:
+            out[k] = [
+                _redact(item, depth + 1) if isinstance(item, dict) else item
+                for item in v
+            ]
         else:
             out[k] = v
     return out

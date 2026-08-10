@@ -22,9 +22,8 @@ import ssl
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -666,15 +665,24 @@ class IntercomDialer:
             lambda f: f.is_response and f.header("CSeq").endswith("REGISTER"),
             timeout=10.0,
         )
-        if frame.status_code == 401:
-            challenge = _parse_challenge(frame.header("WWW-Authenticate"))
+        if frame.status_code in (401, 407):
+            # 407/Proxy-Authenticate (Flexisip on the M22401-W) or
+            # 401/WWW-Authenticate (mrange gateway) — same digest, different
+            # header pair.  Mirrors the non-REGISTER path below.
+            challenge_hdr = (
+                "Proxy-Authenticate" if frame.status_code == 407 else "WWW-Authenticate"
+            )
+            auth_hdr = (
+                "Proxy-Authorization" if frame.status_code == 407 else "Authorization"
+            )
+            challenge = _parse_challenge(frame.header(challenge_hdr))
             self._cseq += 1
             cseq = self._cseq
             auth = _digest(self.username, self.password, "REGISTER", reg_uri, challenge)
             new_branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
             headers[0] = f"Via: SIP/2.0/TLS {self._local_ip}:{self._local_port};branch={new_branch};rport"
             headers[5] = f"CSeq: {cseq} REGISTER"
-            headers.append(f"Authorization: {auth}")
+            headers.append(f"{auth_hdr}: {auth}")
             await self._send_request("REGISTER", reg_uri, headers)
             frame = await self._await_response(
                 lambda f: f.is_response and f.header("CSeq").endswith("REGISTER"),

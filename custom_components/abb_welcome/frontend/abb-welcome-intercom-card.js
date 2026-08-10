@@ -1200,9 +1200,22 @@ const CARD_CSS = `
   ha-card { overflow: hidden; }
   .header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 16px 8px;
+    gap: 12px; padding: 12px 16px 8px;
   }
-  .name { font-size: 1.1em; font-weight: 500; color: var(--primary-text-color); }
+  .name {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 1.1em; font-weight: 500; color: var(--primary-text-color);
+  }
+  .header-meta {
+    display: inline-flex; align-items: center; justify-content: flex-end;
+    gap: 8px; min-width: 0;
+  }
+  .version-badge {
+    flex: 0 0 auto; padding: 2px 7px; border-radius: 10px;
+    background: var(--secondary-background-color, #333);
+    color: var(--secondary-text-color, #aaa);
+    font-size: 0.72em; line-height: 1.35; font-variant-numeric: tabular-nums;
+  }
   .ring-badge {
     display: inline-flex; align-items: center; gap: 6px;
     background: var(--warning-color, #ffa600); color: var(--text-primary-color, #fff);
@@ -1963,7 +1976,10 @@ export class AbbWelcomeIntercomCard extends BaseElement {
       <ha-card>
         <div class="header">
           <span class="name"></span>
-          <span class="ring-badge hidden" role="status"></span>
+          <span class="header-meta">
+            <span class="ring-badge hidden" role="status"></span>
+            <span class="version-badge"></span>
+          </span>
         </div>
         <div class="media">
           <div class="placeholder">
@@ -1988,6 +2004,7 @@ export class AbbWelcomeIntercomCard extends BaseElement {
     this._refs = {
       name: root.querySelector(".name"),
       ringBadge: root.querySelector(".ring-badge"),
+      versionBadge: root.querySelector(".version-badge"),
       media: root.querySelector(".media"),
       placeholder: root.querySelector(".placeholder"),
       placeholderText: root.querySelector(".placeholder-text"),
@@ -2127,6 +2144,12 @@ export class AbbWelcomeIntercomCard extends BaseElement {
       (stateObj &&
         (stateObj.attributes.friendly_name || this._config.camera)) ||
       s.name_default;
+    refs.versionBadge.textContent = `v${CARD_VERSION}`;
+    refs.versionBadge.title = `ABB Welcome Intercom Card v${CARD_VERSION}`;
+    refs.versionBadge.setAttribute(
+      "aria-label",
+      `ABB Welcome Intercom Card version ${CARD_VERSION}`
+    );
 
     // ring badge
     const ringId = this._hass ? this._ringEntity() : "";

@@ -14,6 +14,7 @@ retried without repeating steps that already completed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -69,6 +70,17 @@ def _manifest_version() -> str:
     return str(manifest.get("version", "0"))
 
 
+def _frontend_version() -> str:
+    """Return a human-readable content fingerprint for cache invalidation."""
+    digest = hashlib.sha256()
+    for filename in (CARD_FILENAME, WORKLET_FILENAME):
+        digest.update(filename.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((_FRONTEND_DIR / filename).read_bytes())
+        digest.update(b"\0")
+    return f"{_manifest_version()}-{digest.hexdigest()[:8]}"
+
+
 def card_url(version: str) -> str:
     """Return the versioned Lovelace module URL."""
     return f"{FRONTEND_URL_BASE}/{CARD_FILENAME}?v={version}"
@@ -104,7 +116,7 @@ async def async_register_frontend(hass: HomeAssistant, entry_id: str) -> bool:
             return True
 
         try:
-            version = await hass.async_add_executor_job(_manifest_version)
+            version = await hass.async_add_executor_job(_frontend_version)
             url = card_url(version)
 
             if not state.route_registered:

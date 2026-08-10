@@ -34,7 +34,7 @@ def _manifest_version() -> str:
     return str(manifest["version"])
 
 
-def test_register_serves_manifest_versioned_card_url() -> None:
+def test_register_serves_content_versioned_card_url() -> None:
     hass = _RecordingHass()
 
     with patch.object(frontend.ha_frontend, "add_extra_js_url", MagicMock()) as add_url:
@@ -48,9 +48,28 @@ def test_register_serves_manifest_versioned_card_url() -> None:
     assert config.cache_headers is True
     add_url.assert_called_once_with(
         hass,
-        f"/abb_welcome/frontend/abb-welcome-intercom-card.js?v={_manifest_version()}",
+        f"/abb_welcome/frontend/abb-welcome-intercom-card.js?v={frontend._frontend_version()}",
     )
     assert frontend.DATA_FRONTEND not in hass.data.setdefault("abb_welcome", {})
+
+
+def test_frontend_version_fingerprints_card_and_worklet(tmp_path) -> None:
+    (tmp_path / frontend.CARD_FILENAME).write_text("card-a")
+    (tmp_path / frontend.WORKLET_FILENAME).write_text("worklet-a")
+
+    with (
+        patch.object(frontend, "_FRONTEND_DIR", tmp_path),
+        patch.object(frontend, "_manifest_version", return_value="1.6.0"),
+    ):
+        first = frontend._frontend_version()
+        (tmp_path / frontend.CARD_FILENAME).write_text("card-b")
+        card_changed = frontend._frontend_version()
+        (tmp_path / frontend.WORKLET_FILENAME).write_text("worklet-b")
+        worklet_changed = frontend._frontend_version()
+
+    assert first.startswith("1.6.0-")
+    assert len(first.rsplit("-", 1)[1]) == 8
+    assert len({first, card_changed, worklet_changed}) == 3
 
 
 def test_register_is_idempotent_per_entry_and_across_entries() -> None:

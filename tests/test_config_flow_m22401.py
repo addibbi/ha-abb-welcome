@@ -132,7 +132,7 @@ def test_user_menu_offers_both_hardware_paths() -> None:
     assert result["menu_options"] == ["mrange", "m22401"]
 
 
-def test_m22401_options_hide_unavailable_media_and_unlock_controls() -> None:
+def test_m22401_options_expose_media_controls_but_hide_unlock() -> None:
     entry = SimpleNamespace(
         data={CONST.CONF_GATEWAY_KIND: CONST.GATEWAY_KIND_M22401},
         options={"panel_audio": False},
@@ -147,7 +147,42 @@ def test_m22401_options_hide_unavailable_media_and_unlock_controls() -> None:
 
     assert result["step_id"] == "init"
     schema = getattr(result["data_schema"], "schema", result["data_schema"])
-    assert schema == {}
+    assert set(schema) == {
+        CONST.CONF_LAN_RTSP_HOST,
+        CONST.CONF_LAN_RTSP_PORT,
+        CONST.CONF_ALLOW_PICKUP,
+        CONST.CONF_PANEL_AUDIO,
+    }
+    assert CONST.CONF_UNLOCK_STRATEGY not in schema
+
+
+def test_m22401_options_preserve_disabled_panel_audio_when_omitted() -> None:
+    entry = SimpleNamespace(
+        data={CONST.CONF_GATEWAY_KIND: CONST.GATEWAY_KIND_M22401},
+        options={CONST.CONF_PANEL_AUDIO: False},
+    )
+    flow = FLOW_MODULE.ABBWelcomeOptionsFlow(entry)
+    flow.async_create_entry = lambda *, title, data: {
+        "type": "create_entry",
+        "title": title,
+        "data": data,
+    }
+
+    result = asyncio.run(
+        flow.async_step_init(
+            {
+                CONST.CONF_LAN_RTSP_HOST: " 192.0.2.20 ",
+                CONST.CONF_LAN_RTSP_PORT: 8554,
+                CONST.CONF_ALLOW_PICKUP: True,
+            }
+        )
+    )
+
+    assert result["type"] == "create_entry"
+    assert result["data"][CONST.CONF_PANEL_AUDIO] is False
+    assert result["data"][CONST.CONF_LAN_RTSP_HOST] == "192.0.2.20"
+    assert result["data"][CONST.CONF_LAN_RTSP_PORT] == 8554
+    assert CONST.CONF_UNLOCK_STRATEGY not in result["data"]
 
 
 def test_full_flow_creates_entry_without_touching_gateway_cgi() -> None:

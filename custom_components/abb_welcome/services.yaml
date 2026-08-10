@@ -102,7 +102,7 @@ talk_start:
 
 talk_stop:
   name: Stop talkback
-  description: Stop sending queued microphone audio and return the talkback leg to silence.
+  description: Stop sending queued microphone audio and suspend the talkback RTP leg.
   fields:
     entity_id:
       name: Camera

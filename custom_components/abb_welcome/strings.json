@@ -81,12 +81,13 @@
     "step": {
       "init": {
         "title": "ABB Welcome options",
-        "description": "Door unlock behavior and the LAN RTSP endpoint used by Scrypted/HomeKit.",
+        "description": "Gateway capabilities and the LAN RTSP endpoint used by Scrypted/HomeKit. Panel audio is a diagnostic publication switch only; it does not change SIP negotiation or talkback.",
         "data": {
           "unlock_strategy": "Unlock strategy",
           "lan_rtsp_host": "Advertised Home Assistant LAN host (blank = auto)",
           "lan_rtsp_port": "Preferred LAN RTSP proxy port",
-          "allow_pickup": "Allow pickup from streams"
+          "allow_pickup": "Allow pickup from streams",
+          "panel_audio": "Publish door station audio on the local stream"
         }
       }
     }

@@ -23,6 +23,7 @@ from .const import (
     CONF_ALLOW_PICKUP,
     CONF_LAN_RTSP_HOST,
     CONF_LAN_RTSP_PORT,
+    CONF_PANEL_AUDIO,
     CONF_UNLOCK_STRATEGY,
     DEFAULT_ALLOW_PICKUP,
     DEFAULT_LAN_RTSP_BIND_HOST,
@@ -195,6 +196,7 @@ def _platforms_for_profile(profile: GatewayProfile) -> list[Platform]:
 _RELOAD_OPTION_KEYS = (
     CONF_LAN_RTSP_HOST,
     CONF_LAN_RTSP_PORT,
+    CONF_PANEL_AUDIO,
     CONF_UNLOCK_STRATEGY,
 )
 
@@ -581,6 +583,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             domain=sip_domain,
             port=profile.runtime_factory.listener_port,
             transport=profile.runtime_factory.listener_transport,
+            media_profile=profile.media_profile,
             on_ring=_on_ring,
             on_frame=_on_frame,
             on_state_change=_on_state_change,
@@ -935,9 +938,18 @@ def _cameras_for_talk_service(hass: HomeAssistant, call: ServiceCall) -> list[ob
         raise HomeAssistantError("No ABB Welcome camera target is loaded")
 
     deduped.sort(key=_camera_sort_key)
-    if requested_entity_ids:
-        return deduped
-    return [deduped[0]]
+    if len(deduped) == 1:
+        return [deduped[0]]
+    if not requested_entity_ids:
+        owned = [camera for camera in deduped if getattr(camera, "talkback_owned", False)]
+        if len(owned) == 1:
+            return owned
+        ready = [camera for camera in deduped if getattr(camera, "talkback_ready", False)]
+        if len(ready) == 1:
+            return ready
+    raise HomeAssistantError(
+        "Talkback services require exactly one ABB Welcome camera target"
+    )
 
 
 def _service_entry_ids(
@@ -1137,7 +1149,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 if not callable(feed):
                     raise HomeAssistantError("Selected camera does not support talkback")
                 stats = await feed(pcm, talkback_session_id)
-                _LOGGER.info(
+                _LOGGER.debug(
                     "[abb] talk_pcm16le target=%s bytes=%d stats=%s",
                     getattr(camera, "entity_id", "unknown"),
                     len(pcm),

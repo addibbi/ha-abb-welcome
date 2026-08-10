@@ -28,10 +28,12 @@ from .const import (
     CONF_GATEWAY_UUID_OVERRIDE,
     CONF_LAN_RTSP_HOST,
     CONF_LAN_RTSP_PORT,
+    CONF_PANEL_AUDIO,
     CONF_PORTAL_URL,
     CONF_UNLOCK_STRATEGY,
     DEFAULT_ALLOW_PICKUP,
     DEFAULT_LAN_RTSP_PORT,
+    DEFAULT_PANEL_AUDIO,
     DEFAULT_UNLOCK_STRATEGY,
     DOMAIN,
     SIP_PORT_TLS,
@@ -809,6 +811,9 @@ class ABBWelcomeOptionsFlow(OptionsFlow):
         current_allow_pickup = bool(
             self._entry.options.get(CONF_ALLOW_PICKUP, DEFAULT_ALLOW_PICKUP)
         )
+        current_panel_audio = bool(
+            self._entry.options.get(CONF_PANEL_AUDIO, DEFAULT_PANEL_AUDIO)
+        )
         fields: dict[vol.Marker, object] = {}
         if self._profile.supports(GatewayCapability.UNLOCK):
             fields[
@@ -830,6 +835,10 @@ class ABBWelcomeOptionsFlow(OptionsFlow):
         if self._profile.supports(GatewayCapability.PICKUP_CONTROL):
             fields[
                 vol.Required(CONF_ALLOW_PICKUP, default=current_allow_pickup)
+            ] = selector.BooleanSelector()
+        if self._profile.supports(GatewayCapability.PANEL_AUDIO_DIAGNOSTIC):
+            fields[
+                vol.Required(CONF_PANEL_AUDIO, default=current_panel_audio)
             ] = selector.BooleanSelector()
         return self.async_show_form(
             step_id="init", data_schema=vol.Schema(fields)

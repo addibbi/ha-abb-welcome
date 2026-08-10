@@ -32,6 +32,7 @@ class GatewayCapability(str, Enum):
     PICKUP_CONTROL = "pickup_control"
     DOOR_REFRESH = "door_refresh"
     INVITE_DOOR_DISCOVERY = "invite_door_discovery"
+    PANEL_AUDIO_DIAGNOSTIC = "panel_audio_diagnostic"
     ONVIF_BACKCHANNEL = "onvif_backchannel"
 
 
@@ -65,6 +66,14 @@ class MediaProfile:
     audio_clock_rate: int
     samples_per_packet: int
     packets_per_second: int
+    audio_codec: str = "PCMA/8000"
+    video_codec: str = "H264/90000"
+    public_audio_payload_type: int = 8
+    public_video_payload_type: int = 96
+    audio_wire_payload_aliases: frozenset[int] = frozenset()
+    video_wire_payload_aliases: frozenset[int] = frozenset()
+    gate_until_sps: bool = False
+    request_keyframes_until_sps: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -75,6 +84,33 @@ class MediaProfile:
             != self.audio_clock_rate
         ):
             raise ValueError("media packet cadence must match its audio clock")
+        if not self.audio_codec or not self.video_codec:
+            raise ValueError("media codecs must be explicit")
+        if not 0 <= self.public_audio_payload_type <= 127:
+            raise ValueError("audio payload type must be in the RTP range")
+        if not 0 <= self.public_video_payload_type <= 127:
+            raise ValueError("video payload type must be in the RTP range")
+        if any(
+            payload_type < 0 or payload_type > 127
+            for payload_type in (
+                *self.audio_wire_payload_aliases,
+                *self.video_wire_payload_aliases,
+            )
+        ):
+            raise ValueError("wire payload aliases must be in the RTP range")
+
+    @property
+    def packet_time_ms(self) -> float:
+        """Return the negotiated audio packet duration in milliseconds."""
+        return 1000.0 / self.packets_per_second
+
+    def accepted_audio_payload_types(self, negotiated: int) -> frozenset[int]:
+        """Return the explicit audio PT allowlist for one negotiated session."""
+        return frozenset({negotiated, *self.audio_wire_payload_aliases})
+
+    def accepted_video_payload_types(self, negotiated: int) -> frozenset[int]:
+        """Return the explicit video PT allowlist for one negotiated session."""
+        return frozenset({negotiated, *self.video_wire_payload_aliases})
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +182,8 @@ class GatewayProfile:
             self.media_profile is not None
         ):
             raise ValueError("video capability and media profile disagree")
+        if self.supports(GatewayCapability.TALKBACK) and self.media_profile is None:
+            raise ValueError("talkback requires a media profile")
 
     def supports(self, capability: GatewayCapability) -> bool:
         """Return whether this profile exposes ``capability``."""
@@ -203,6 +241,9 @@ _MRANGE_PROFILE = GatewayProfile(
         audio_clock_rate=8000,
         samples_per_packet=160,
         packets_per_second=50,
+        # MRANGE can advertise H.264 as PT 102 while emitting PT 96 on wire.
+        # Keep this hardware quirk profile-scoped instead of accepting any PT.
+        video_wire_payload_aliases=frozenset({96}),
     ),
 )
 
@@ -219,7 +260,11 @@ _M22401_PROFILE = GatewayProfile(
             GatewayCapability.CLOUD_SCREENSHOTS,
             GatewayCapability.REDACT_CLOUD_IDENTIFIERS,
             GatewayCapability.REALTIME_RING,
+            GatewayCapability.VIDEO_STREAM,
+            GatewayCapability.TALKBACK,
+            GatewayCapability.PICKUP_CONTROL,
             GatewayCapability.INVITE_DOOR_DISCOVERY,
+            GatewayCapability.PANEL_AUDIO_DIAGNOSTIC,
         }
     ),
     platforms=(
@@ -228,6 +273,8 @@ _M22401_PROFILE = GatewayProfile(
         "image",
         "event",
         "sensor",
+        "camera",
+        "switch",
     ),
     pairing_adapter=PairingAdapter(
         key="m22401_portal",
@@ -246,7 +293,14 @@ _M22401_PROFILE = GatewayProfile(
     ),
     door_provider=DoorProviderFactory(learn_from_invite=True),
     unlock_adapter=UnlockAdapterType.UNAVAILABLE,
-    media_profile=None,
+    media_profile=MediaProfile(
+        key="m22401_h264_pcma",
+        audio_clock_rate=8000,
+        samples_per_packet=80,
+        packets_per_second=100,
+        gate_until_sps=True,
+        request_keyframes_until_sps=True,
+    ),
 )
 
 GATEWAY_PROFILES: Mapping[str, GatewayProfile] = MappingProxyType(

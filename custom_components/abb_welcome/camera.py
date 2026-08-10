@@ -32,13 +32,19 @@ from urllib.parse import urljoin, urlparse
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from go2rtc_client.ws import (
     Go2RtcWsClient,
+)
+from go2rtc_client.ws import (
     WebRTCAnswer as Go2RTCAnswer,
+)
+from go2rtc_client.ws import (
     WebRTCCandidate as Go2RTCCandidate,
+)
+from go2rtc_client.ws import (
     WebRTCOffer as Go2RTCOffer,
+)
+from go2rtc_client.ws import (
     WsError as Go2RTCWsError,
 )
-from webrtc_models import RTCIceCandidateInit
-
 from homeassistant.components.camera import (
     Camera,
     CameraCapabilities,
@@ -54,10 +60,18 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from webrtc_models import RTCIceCandidateInit
 
-from .const import DOMAIN, GO2RTC_RTSP_HOST, GO2RTC_RTSP_PORT
+from .const import (
+    CONF_PANEL_AUDIO,
+    DEFAULT_PANEL_AUDIO,
+    DOMAIN,
+    GO2RTC_RTSP_HOST,
+    GO2RTC_RTSP_PORT,
+)
 from .device import gateway_device_info
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayCapability, GatewayProfile, MediaProfile
+from .gateway_runtime import GatewayRuntime, TalkbackLease
 from .intercom_dialer import Door, IntercomDialer
 from .media_pipeline import StreamSession
 from .rtsp_server import (
@@ -118,6 +132,12 @@ async def async_setup_entry(
     data = hass.data[DOMAIN][entry.entry_id]
     data.setdefault("camera_entities_by_entity_id", {})
     data.setdefault("camera_entities_by_station", {})
+    profile: GatewayProfile = data["gateway_profile"]
+    if (
+        not profile.supports(GatewayCapability.VIDEO_STREAM)
+        or profile.media_profile is None
+    ):
+        return
     sip_user = entry.data.get("sip_username")
     sip_pass = entry.data.get("sip_password")
     sip_domain = entry.data.get("sip_domain")
@@ -127,7 +147,12 @@ async def async_setup_entry(
         return
 
     gateway_uuid = entry.data.get("gateway_uuid", "unknown")
-    profile: GatewayProfile = data["gateway_profile"]
+    runtime: GatewayRuntime = data["runtime"]
+    panel_audio = (
+        bool(entry.options.get(CONF_PANEL_AUDIO, DEFAULT_PANEL_AUDIO))
+        if profile.supports(GatewayCapability.PANEL_AUDIO_DIAGNOSTIC)
+        else True
+    )
     door_meta: dict[str, tuple[Door, str, bool | str | int | None]] = {}
     camera_entities: dict[tuple[str, int], ABBWelcomeCamera] = {}
     created_indexes: dict[str, set[int]] = {}
@@ -156,6 +181,9 @@ async def async_setup_entry(
                 incoming_listener=data.get("sip_listener"),
                 door=door,
                 camera_index=exposed_index,
+                media_profile=profile.media_profile,
+                panel_audio=panel_audio,
+                talkback_lease=runtime.talkback_lease,
             )
             stream_coordinators[coordinator_key] = coordinator
         camera = ABBWelcomeCamera(
@@ -264,6 +292,7 @@ async def async_setup_entry(
         on_camera_count=_on_camera_count_detected,
     )
     data["intercom_dialer"] = dialer
+    runtime.intercom_dialer = dialer
 
     async def _close_dialer(*_args) -> None:
         await dialer.close()
@@ -348,15 +377,21 @@ class StationStreamCoordinator:
         incoming_listener: object | None,
         door: Door,
         camera_index: int | None,
+        media_profile: MediaProfile,
+        panel_audio: bool,
+        talkback_lease: TalkbackLease,
     ) -> None:
         self.hass = hass
         self.entry_id = entry_id
         self.door = door
         self.camera_index = camera_index
+        self.media_profile = media_profile
+        self.panel_audio = panel_audio
+        self._talkback_lease = talkback_lease
         self._stream_lock = asyncio.Lock()
         self._rtsp_play_sessions: list[RtspSession] = []
         self._close_task: asyncio.Task | None = None
-        self._talkback_owner = ""
+        self._tone_task: asyncio.Task | None = None
         self._state_callbacks: list[Callable[[], None]] = []
         self.session = StreamSession(
             dialer=dialer,
@@ -366,6 +401,7 @@ class StationStreamCoordinator:
             incoming_listener=incoming_listener,
             pickup_allowed=lambda: is_pickup_allowed(self.hass, self.entry_id),
             on_call_ended=self._on_gateway_call_ended,
+            media_profile=media_profile,
         )
 
     @property
@@ -390,11 +426,15 @@ class StationStreamCoordinator:
 
     @property
     def talkback_owner(self) -> str:
-        return self._talkback_owner
+        return self._talkback_lease.owner_for(self)
+
+    @property
+    def talkback_owned(self) -> bool:
+        return self._talkback_lease.held_by(self)
 
     def talkback_stats(self) -> dict[str, Any]:
         stats = self.session.talkback_stats()
-        stats["owner"] = self._talkback_owner
+        stats["owner"] = self.talkback_owner
         return stats
 
     def add_state_callback(self, callback: Callable[[], None]) -> None:
@@ -407,9 +447,9 @@ class StationStreamCoordinator:
         ]
 
     def _notify_state(self) -> None:
-        for callback in list(self._state_callbacks):
+        for state_callback in list(self._state_callbacks):
             try:
-                callback()
+                state_callback()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("[abb] stream coordinator callback failed: %s", err)
 
@@ -417,6 +457,31 @@ class StationStreamCoordinator:
         if self._close_task is not None and not self._close_task.done():
             self._close_task.cancel()
         self._close_task = None
+
+    async def _cancel_tone_task(self) -> None:
+        task = self._tone_task
+        if task is None or task is asyncio.current_task() or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+
+    async def _close_session_to_completion(self) -> None:
+        """Finish an in-progress media teardown before releasing its lock."""
+        close_task = asyncio.create_task(
+            self.session.close(),
+            name=f"abb_stream_session_close_{self.door.station_id}",
+        )
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            # A new PLAY cancels the grace task. Once teardown has begun, let
+            # it finish so the new attach cannot observe ``active`` with the
+            # RTP transports and talk sender already gone.
+            await close_task
+            raise
 
     async def attach_rtsp_session(self, sess: RtspSession) -> bool:
         self._cancel_close_task()
@@ -438,7 +503,7 @@ class StationStreamCoordinator:
             async with self._stream_lock:
                 if not self.session.active:
                     await self.session.open()
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             self._discard_rtsp_play_session(sess)
             if not self._rtsp_play_sessions:
                 self.session.set_packet_handlers(on_video=None, on_audio=None)
@@ -473,7 +538,14 @@ class StationStreamCoordinator:
         self._notify_state()
 
     def _on_gateway_call_ended(self, call_id: str, reason: str) -> None:
+        tone_task = self._tone_task
+        tone_active = tone_task is not None and not tone_task.done()
+        if tone_active:
+            tone_task.cancel()
+        owner_released = False if tone_active else self._talkback_lease.release(self)
         if not self._rtsp_play_sessions:
+            if owner_released:
+                self._notify_state()
             return
         sessions = list(self._rtsp_play_sessions)
         self._rtsp_play_sessions = []
@@ -492,13 +564,23 @@ class StationStreamCoordinator:
 
     async def force_close(self) -> None:
         self._cancel_close_task()
+        await self._cancel_tone_task()
+        sessions = list(self._rtsp_play_sessions)
         self._rtsp_play_sessions = []
         self.session.set_packet_handlers(on_video=None, on_audio=None)
+        for sess in sessions:
+            sess.close()
+        close_cancelled: asyncio.CancelledError | None = None
         async with self._stream_lock:
             if self.session.active:
-                await self.session.close()
-        self._talkback_owner = ""
+                try:
+                    await self._close_session_to_completion()
+                except asyncio.CancelledError as err:
+                    close_cancelled = err
+        self._talkback_lease.release(self)
         self._notify_state()
+        if close_cancelled is not None:
+            raise close_cancelled
 
     def _schedule_close(self) -> None:
         self._cancel_close_task()
@@ -514,13 +596,20 @@ class StationStreamCoordinator:
             return
         if self._rtsp_play_sessions:
             return
+        close_cancelled: asyncio.CancelledError | None = None
         async with self._stream_lock:
             if self._rtsp_play_sessions:
                 return
+            await self._cancel_tone_task()
             if self.session.active:
-                await self.session.close()
-        self._talkback_owner = ""
+                try:
+                    await self._close_session_to_completion()
+                except asyncio.CancelledError as err:
+                    close_cancelled = err
+        self._talkback_lease.release(self)
         self._notify_state()
+        if close_cancelled is not None:
+            raise close_cancelled
 
     def _add_rtsp_play_session(self, sess: RtspSession) -> None:
         if any(client is sess for client in self._rtsp_play_sessions):
@@ -542,6 +631,8 @@ class StationStreamCoordinator:
             self._notify_state()
 
     def _forward_audio(self, packet: bytes) -> None:
+        if not self.panel_audio:
+            return
         for client in list(self._rtsp_play_sessions):
             if not client.push_rtp(AUDIO_RTP_CHANNEL, packet):
                 self._discard_rtsp_play_session(client)
@@ -552,29 +643,35 @@ class StationStreamCoordinator:
 
     def start_talkback(self, session_id: str = "") -> dict[str, Any]:
         session_id = str(session_id or "").strip()
-        if self._talkback_owner and session_id and self._talkback_owner != session_id:
-            _LOGGER.info(
-                "[abb] talkback owner changing for station=%s old=%s new=%s",
-                self.door.station_id or self.door.address,
-                self._talkback_owner,
-                session_id,
-            )
-        self._talkback_owner = session_id
-        stats = self.session.start_talkback()
-        stats["owner"] = self._talkback_owner
+        if self._tone_task is not None and not self._tone_task.done():
+            raise RuntimeError("push-to-talk is unavailable during diagnostic tone")
+        token = self._talkback_lease.acquire(self, session_id)
+        try:
+            stats = self.session.start_talkback()
+        except Exception:
+            self._talkback_lease.release(self, session_id, token=token)
+            raise
+        stats["owner"] = self.talkback_owner
         self._notify_state()
         return stats
 
     def stop_talkback(self, session_id: str = "") -> dict[str, Any]:
         session_id = str(session_id or "").strip()
-        if session_id and self._talkback_owner and session_id != self._talkback_owner:
+        if not self._talkback_lease.owns(self, session_id):
             stats = self.talkback_stats()
             stats["ignored"] = True
             stats["ignore_reason"] = "talkback_session_owner_mismatch"
             return stats
+        if self._tone_task is not None and not self._tone_task.done():
+            self._tone_task.cancel()
+            stats = self.session.stop_talkback()
+            stats["tone_cancelled"] = True
+            stats["owner"] = self.talkback_owner
+            self._notify_state()
+            return stats
         stats = self.session.stop_talkback()
-        self._talkback_owner = ""
-        stats["owner"] = self._talkback_owner
+        self._talkback_lease.release(self, session_id)
+        stats["owner"] = self.talkback_owner
         self._notify_state()
         return stats
 
@@ -584,24 +681,24 @@ class StationStreamCoordinator:
         session_id: str = "",
     ) -> dict[str, Any]:
         session_id = str(session_id or "").strip()
-        if session_id and self._talkback_owner and session_id != self._talkback_owner:
+        if not self._talkback_lease.owns(self, session_id):
             stats = self.talkback_stats()
             stats["queued_frames_now"] = 0
             stats["ignored"] = True
-            stats["ignore_reason"] = "talkback_session_owner_mismatch"
+            stats["ignore_reason"] = (
+                "talkback_session_owner_mismatch"
+                if self._talkback_lease.active
+                else "talkback_not_started"
+            )
             return stats
-        owner_claimed = False
-        if session_id and not self._talkback_owner:
-            self._talkback_owner = session_id
-            owner_claimed = True
+        if self._tone_task is not None and not self._tone_task.done():
+            stats = self.talkback_stats()
+            stats["queued_frames_now"] = 0
+            stats["ignored"] = True
+            stats["ignore_reason"] = "diagnostic_tone_active"
+            return stats
         stats = self.session.feed_talkback_pcm16le(pcm)
-        stats["owner"] = self._talkback_owner
-        # The audio feed runs 10-20x/sec; writing HA entity state on every
-        # chunk floods the state machine, recorder and websocket subscribers
-        # for no benefit (the counters are diagnostics).  Only reflect real
-        # transitions — here, the first time this session claims talkback.
-        if owner_claimed:
-            self._notify_state()
+        stats["owner"] = self.talkback_owner
         return stats
 
     async def send_talkback_tone(
@@ -613,21 +710,24 @@ class StationStreamCoordinator:
         session_id: str = "",
     ) -> dict[str, Any]:
         session_id = str(session_id or "").strip()
-        if session_id and self._talkback_owner and session_id != self._talkback_owner:
-            stats = self.talkback_stats()
-            stats["ignored"] = True
-            stats["ignore_reason"] = "talkback_session_owner_mismatch"
+        if self._talkback_lease.held_by(self):
+            raise RuntimeError("talkback tone is unavailable during push-to-talk")
+        token = self._talkback_lease.acquire(self, session_id)
+        tone_task = asyncio.current_task()
+        self._tone_task = tone_task
+        try:
+            stats = await self.session.send_talkback_tone(
+                duration_ms=duration_ms,
+                frequency_hz=frequency_hz,
+                amplitude=amplitude,
+            )
+            stats["owner"] = self.talkback_owner
             return stats
-        if session_id and not self._talkback_owner:
-            self._talkback_owner = session_id
-        stats = await self.session.send_talkback_tone(
-            duration_ms=duration_ms,
-            frequency_hz=frequency_hz,
-            amplitude=amplitude,
-        )
-        stats["owner"] = self._talkback_owner
-        self._notify_state()
-        return stats
+        finally:
+            if self._tone_task is tone_task:
+                self._tone_task = None
+            self._talkback_lease.release(self, session_id, token=token)
+            self._notify_state()
 
 
 class ABBWelcomeCamera(Camera):
@@ -657,6 +757,7 @@ class ABBWelcomeCamera(Camera):
         self._coordinator = coordinator
         self._door = door
         self._gateway_uuid = gateway_uuid
+        self._profile = profile
         self._camera_index = camera_index
         self._camera_count = camera_count
         self._station_type = station_type
@@ -724,8 +825,15 @@ class ABBWelcomeCamera(Camera):
             "rtsp_sessions": self._rtsp.session_count,
             "stream_clients": self._coordinator.client_count,
             "stream_active": self._coordinator.active,
-            "snapshot_event_id": snapshot.event_id if snapshot else "",
+            "snapshot_event_id": (
+                ""
+                if self._profile.supports(
+                    GatewayCapability.REDACT_CLOUD_IDENTIFIERS
+                )
+                else snapshot.event_id if snapshot else ""
+            ),
             "snapshot_station_id": snapshot.station_id if snapshot else "",
+            "panel_audio": self._coordinator.panel_audio,
             "talkback_ready": self._coordinator.talkback_ready,
             "talkback_talking": bool(talkback_stats.get("talking")),
             "talkback_packets": int(talkback_stats.get("packets", 0) or 0),
@@ -983,11 +1091,13 @@ class ABBWelcomeCamera(Camera):
             )
             return None
         codec = self._coordinator.video_codec or "H264/90000"
-        # WebRTC matcher needs a profile-level-id; ABB doesn't include
-        # one in its SDP answer (we'd just have packetization-mode), and
-        # without it go2rtc 1.9.9 logs "codecs not matched".  42e01f =
-        # Constrained Baseline @ Level 3.1 — a safe lowest-common-
-        # denominator that essentially all WebRTC clients accept.
+        media_profile = self._coordinator.media_profile
+        video_pt = media_profile.public_video_payload_type
+        audio_pt = media_profile.public_audio_payload_type
+        # WebRTC matching needs profile-level-id, but ABB omits it from its
+        # SDP answer.  Bootstrap the first view with a broadly compatible
+        # value; StreamSession replaces it with the profile and sprop parameter
+        # sets observed in-band, and retains those for subsequent DESCRIBEs.
         fmtp = (
             self._coordinator.video_fmtp
             or "packetization-mode=1;profile-level-id=42e01f"
@@ -1004,15 +1114,20 @@ class ABBWelcomeCamera(Camera):
             "c=IN IP4 127.0.0.1",
             "t=0 0",
             "a=control:*",
-            "m=video 0 RTP/AVP 96",
-            f"a=rtpmap:96 {codec}",
-            f"a=fmtp:96 {fmtp}",
+            f"m=video 0 RTP/AVP {video_pt}",
+            f"a=rtpmap:{video_pt} {codec}",
+            f"a=fmtp:{video_pt} {fmtp}",
             "a=control:trackID=0",
-            "m=audio 0 RTP/AVP 8",
-            "a=rtpmap:8 PCMA/8000",
-            "a=control:trackID=1",
-            "",
         ]
+        if self._coordinator.panel_audio:
+            sdp_lines.extend(
+                [
+                    f"m=audio 0 RTP/AVP {audio_pt}",
+                    f"a=rtpmap:{audio_pt} {media_profile.audio_codec}",
+                    "a=control:trackID=1",
+                ]
+            )
+        sdp_lines.append("")
         _LOGGER.info(
             "[abb] camera %s: DESCRIBE returning SDP codec=%s fmtp=%s "
             "camera_index=%s",
@@ -1077,6 +1192,10 @@ class ABBWelcomeCamera(Camera):
     @property
     def talkback_ready(self) -> bool:
         return self._coordinator.talkback_ready
+
+    @property
+    def talkback_owned(self) -> bool:
+        return self._coordinator.talkback_owned
 
     @property
     def talkback_stats(self) -> dict[str, Any]:

@@ -29,7 +29,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_ALLOW_PICKUP, DEFAULT_ALLOW_PICKUP, DOMAIN
 from .device import gateway_device_info
-from .gateway_profile import GatewayProfile
+from .gateway_profile import GatewayCapability, GatewayProfile
 from .streaming_state import (
     ARM_REASON_MANUAL,
     MANUAL_ARM_SECONDS,
@@ -53,12 +53,14 @@ async def async_setup_entry(
     if not entry.data.get("doors"):
         return
     profile: GatewayProfile = hass.data[DOMAIN][entry.entry_id]["gateway_profile"]
-    async_add_entities(
-        [
-            ABBStreamingArmedSwitch(hass, entry, profile),
-            ABBAllowPickupSwitch(hass, entry, profile),
-        ]
-    )
+    entities: list[SwitchEntity] = []
+    if profile.supports(GatewayCapability.VIDEO_STREAM):
+        entities.append(ABBStreamingArmedSwitch(hass, entry, profile))
+    if profile.supports(GatewayCapability.PICKUP_CONTROL):
+        entities.append(ABBAllowPickupSwitch(hass, entry, profile))
+    if entities:
+        async_add_entities(entities)
+
 
 class ABBStreamingArmedSwitch(SwitchEntity):
     """Per-gateway switch gating camera streaming."""

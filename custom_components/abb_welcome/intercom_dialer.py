@@ -154,12 +154,15 @@ class MediaDescription:
     connection_ip: str = ""
     rtpmap: dict[int, str] = field(default_factory=dict)
     fmtp: dict[int, str] = field(default_factory=dict)
+    crypto: list[str] = field(default_factory=list)
     direction: str = ""  # sendrecv | sendonly | recvonly | inactive
 
 
 @dataclass
 class ParsedSdp:
     session_ip: str = ""
+    crypto: list[str] = field(default_factory=list)
+    direction: str = ""
     medias: list[MediaDescription] = field(default_factory=list)
 
 
@@ -200,10 +203,17 @@ def parse_sdp(body: bytes | str) -> ParsedSdp:
                 current.fmtp[int(pt_str)] = params.strip()
             except ValueError:
                 continue
-        elif current is not None and line.startswith("a=") and line[2:].rstrip() in (
+        elif line.startswith("a=crypto:"):
+            target_crypto = sdp.crypto if current is None else current.crypto
+            target_crypto.append(line[len("a=crypto:"):].strip())
+        elif line.startswith("a=") and line[2:].rstrip() in (
             "sendrecv", "sendonly", "recvonly", "inactive"
         ):
-            current.direction = line[2:].rstrip()
+            direction = line[2:].rstrip()
+            if current is None:
+                sdp.direction = direction
+            else:
+                current.direction = direction
     return sdp
 
 
@@ -429,6 +439,16 @@ class IntercomDialer:
         try:
             await self._register(DEFAULT_REGISTER_EXPIRES)
             self._registered = True
+        except asyncio.CancelledError:
+            cleanup = asyncio.create_task(
+                self._reset_connection_locked(),
+                name="abb_cancelled_dialer_connect_cleanup",
+            )
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+            raise
         except Exception:
             await self._reset_connection_locked()
             raise
@@ -694,9 +714,11 @@ class IntercomDialer:
 
     async def dial(self, door: Door, *, audio_port: int, video_port: int) -> CallState:
         for attempt in range(2):
+            call_operation_started = False
             try:
                 await self.ensure_connected()
                 async with self._lock:
+                    call_operation_started = True
                     # The intercom is exclusive — we can't have two simultaneous
                     # calls to the gateway.  If a previous call is still active
                     # (e.g. another camera entity hasn't finished its grace-
@@ -715,6 +737,21 @@ class IntercomDialer:
                         except Exception as err:  # noqa: BLE001
                             _LOGGER.debug("[abb] dialer replace-hangup failed: %s", err)
                     return await self._dial_locked(door, audio_port, video_port)
+            except asyncio.CancelledError:
+                if call_operation_started:
+                    async def _cleanup_cancelled_dial() -> None:
+                        async with self._lock:
+                            await self._reset_connection_locked()
+
+                    cleanup = asyncio.create_task(
+                        _cleanup_cancelled_dial(),
+                        name="abb_cancelled_dial_cleanup",
+                    )
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        await cleanup
+                raise
             except ConnectionError as err:
                 async with self._lock:
                     await self._reset_connection_locked()

@@ -1,8 +1,8 @@
 """Behavior contract for gateway profiles introduced by the PR1 refactor.
 
 The module is loaded directly so these focused unit tests do not require a
-Home Assistant installation. PR2 adds the M22401 profile without weakening
-the behavior-preserving MRANGE contract introduced in PR1.
+Home Assistant installation. PR3 adds the M22401 media surface without
+weakening the behavior-preserving MRANGE contract introduced in PR1.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ def test_mrange_capabilities_are_nonempty_typed_and_immutable() -> None:
     assert not hasattr(profile.capabilities, "add")
 
 
-def test_m22401_profile_exposes_only_verified_pr2_runtime_capabilities() -> None:
+def test_m22401_profile_exposes_verified_pr3_runtime_capabilities() -> None:
     profile = gateway_profile.get_gateway_profile(M22401_KIND)
 
     assert profile.name == "ABB Welcome M22401-W"
@@ -68,7 +68,11 @@ def test_m22401_profile_exposes_only_verified_pr2_runtime_capabilities() -> None
             gateway_profile.GatewayCapability.CLOUD_SCREENSHOTS,
             gateway_profile.GatewayCapability.REDACT_CLOUD_IDENTIFIERS,
             gateway_profile.GatewayCapability.REALTIME_RING,
+            gateway_profile.GatewayCapability.VIDEO_STREAM,
+            gateway_profile.GatewayCapability.TALKBACK,
+            gateway_profile.GatewayCapability.PICKUP_CONTROL,
             gateway_profile.GatewayCapability.INVITE_DOOR_DISCOVERY,
+            gateway_profile.GatewayCapability.PANEL_AUDIO_DIAGNOSTIC,
         }
     )
     assert profile.platforms == (
@@ -77,6 +81,8 @@ def test_m22401_profile_exposes_only_verified_pr2_runtime_capabilities() -> None
         "image",
         "event",
         "sensor",
+        "camera",
+        "switch",
     )
 
 
@@ -104,6 +110,7 @@ def test_profiles_declare_pairing_runtime_door_unlock_and_media_adapters() -> No
         audio_clock_rate=8000,
         samples_per_packet=160,
         packets_per_second=50,
+        video_wire_payload_aliases=frozenset({96}),
     )
 
     assert m22401.pairing_adapter.key == "m22401_portal"
@@ -115,7 +122,21 @@ def test_profiles_declare_pairing_runtime_door_unlock_and_media_adapters() -> No
         m22401.unlock_adapter
         is gateway_profile.UnlockAdapterType.UNAVAILABLE
     )
-    assert m22401.media_profile is None
+    assert m22401.media_profile == gateway_profile.MediaProfile(
+        key="m22401_h264_pcma",
+        audio_clock_rate=8000,
+        samples_per_packet=80,
+        packets_per_second=100,
+        gate_until_sps=True,
+        request_keyframes_until_sps=True,
+    )
+
+    assert mrange.media_profile.accepted_video_payload_types(102) == frozenset(
+        {96, 102}
+    )
+    assert m22401.media_profile.accepted_video_payload_types(102) == frozenset(
+        {102}
+    )
 
 
 def test_supports_matches_capability_membership() -> None:

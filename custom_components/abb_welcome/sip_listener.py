@@ -33,7 +33,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .intercom_dialer import ParsedSdp, parse_sdp
+from .gateway_profile import MediaProfile
+from .intercom_dialer import MediaDescription, ParsedSdp, parse_sdp
+from .media_crypto import parse_session_crypto
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -280,23 +282,97 @@ def _refresh_interval(granted: int) -> float:
     return max(0.1, granted / 2)
 
 
+@dataclass(frozen=True, slots=True)
+class _SelectedPayload:
+    """One unambiguous codec selection tied to its SDP media description."""
+
+    description: MediaDescription
+    payload_type: int
+    rtpmap: str
+    fmtp: str | None
+    proto: str
+
+
+_SUPPORTED_RTP_PROTOCOLS = frozenset({"RTP/AVP", "RTP/AVPF"})
+
+
+def _select_preferred_payload(
+    offer: ParsedSdp,
+    media: str,
+    preferred: tuple[str, ...],
+    *,
+    allowed_directions: frozenset[str],
+) -> _SelectedPayload | None:
+    if offer.crypto:
+        raise ValueError("session-level crypto is unsupported")
+    active_descriptions = [
+        desc for desc in offer.medias if desc.media == media and desc.port > 0
+    ]
+    if len(active_descriptions) > 1:
+        raise ValueError(f"incoming {media} media offer is ambiguous")
+    matches: list[_SelectedPayload] = []
+    for desc in active_descriptions:
+        for codec in preferred:
+            for pt in desc.payload_types:
+                rtpmap = desc.rtpmap.get(pt, "")
+                if not rtpmap and pt == 8:
+                    rtpmap = "PCMA/8000"
+                if codec.casefold() == rtpmap.casefold():
+                    proto = (desc.proto or "").upper()
+                    if proto not in _SUPPORTED_RTP_PROTOCOLS:
+                        raise ValueError(
+                            f"incoming {media} media uses unsupported protocol"
+                        )
+                    direction = (
+                        desc.direction or offer.direction or "sendrecv"
+                    ).casefold()
+                    if direction not in allowed_directions:
+                        raise ValueError(
+                            f"incoming {media} media has incompatible direction"
+                        )
+                    matches.append(
+                        _SelectedPayload(
+                            description=desc,
+                            payload_type=pt,
+                            rtpmap=rtpmap,
+                            fmtp=desc.fmtp.get(pt),
+                            proto=proto,
+                        )
+                    )
+                    break
+            if matches and matches[-1].description is desc:
+                break
+    if len(matches) > 1:
+        raise ValueError(f"incoming {media} media offer is ambiguous")
+    return matches[0] if matches else None
+
+
 def _preferred_payload(
     offer: ParsedSdp,
     media: str,
     preferred: tuple[str, ...],
 ) -> tuple[int, str, str | None, str] | None:
-    for desc in offer.medias:
-        if desc.media != media:
-            continue
-        for codec in preferred:
-            for pt in desc.payload_types:
-                rtpmap = desc.rtpmap.get(pt, "")
-                if codec.lower() in rtpmap.lower():
-                    return pt, rtpmap, desc.fmtp.get(pt), desc.proto or "RTP/AVP"
-        if desc.payload_types:
-            pt = desc.payload_types[0]
-            return pt, desc.rtpmap.get(pt, ""), desc.fmtp.get(pt), desc.proto or "RTP/AVP"
-    return None
+    """Return the selected tuple for compatibility with focused helpers."""
+    selected = _select_preferred_payload(
+        offer,
+        media,
+        preferred,
+        allowed_directions=frozenset({"sendrecv"}),
+    )
+    if selected is None:
+        return None
+    return (
+        selected.payload_type,
+        selected.rtpmap,
+        selected.fmtp,
+        selected.proto,
+    )
+
+
+def _crypto_attribute_for_media(description: MediaDescription) -> str | None:
+    """Return crypto from the exact media description selected for the codec."""
+    crypto = parse_session_crypto(description.crypto)
+    return crypto.as_sdp_attribute() if crypto is not None else None
 
 
 def _build_answer_sdp(
@@ -306,8 +382,26 @@ def _build_answer_sdp(
     media_ip: str,
     audio_port: int,
     video_port: int,
+    media_profile: MediaProfile | None = None,
 ) -> str:
     """Build a conservative SDP answer for an incoming door-station INVITE."""
+    audio_codec = media_profile.audio_codec if media_profile else "PCMA/8000"
+    video_codec = media_profile.video_codec if media_profile else "H264/90000"
+    audio = _select_preferred_payload(
+        offer,
+        "audio",
+        (audio_codec,),
+        allowed_directions=frozenset({"sendrecv"}),
+    )
+    video = _select_preferred_payload(
+        offer,
+        "video",
+        (video_codec,),
+        allowed_directions=frozenset({"sendrecv", "sendonly"}),
+    )
+    if audio is None or video is None:
+        raise ValueError("incoming media offer must include PCMA and H264")
+
     sid = int(time.time() * 1000)
     lines = [
         "v=0",
@@ -318,26 +412,42 @@ def _build_answer_sdp(
         "t=0 0",
     ]
 
-    audio = _preferred_payload(offer, "audio", ("PCMA/8000", "PCMU/8000"))
-    if audio is not None:
-        pt, rtpmap, _fmtp, proto = audio
-        lines.extend([
-            f"m=audio {audio_port} {proto} {pt}",
-            f"a=rtpmap:{pt} {rtpmap or 'PCMA/8000'}",
-            "a=ptime:20",
-            "a=sendrecv",
-        ])
+    audio_pt = audio.payload_type
+    audio_rtpmap = audio.rtpmap
+    audio_proto = audio.proto
+    packet_time_ms = media_profile.packet_time_ms if media_profile else 20.0
+    lines.extend([
+        f"m=audio {audio_port} {audio_proto} {audio_pt}",
+        f"a=rtpmap:{audio_pt} {audio_rtpmap or audio_codec}",
+        f"a=ptime:{packet_time_ms:g}",
+        "a=sendrecv",
+    ])
+    audio_crypto = _crypto_attribute_for_media(audio.description)
+    if audio_crypto is not None:
+        lines.append(f"a=crypto:{audio_crypto}")
 
-    video = _preferred_payload(offer, "video", ("H264/90000",))
-    if video is not None:
-        pt, rtpmap, fmtp, proto = video
-        lines.extend([
-            f"m=video {video_port} {proto} {pt}",
-            f"a=rtpmap:{pt} {rtpmap or 'H264/90000'}",
-        ])
-        if fmtp:
-            lines.append(f"a=fmtp:{pt} {fmtp}")
-        lines.append("a=sendrecv")
+    video_pt = video.payload_type
+    video_rtpmap = video.rtpmap
+    video_fmtp = video.fmtp
+    video_proto = video.proto
+    lines.extend([
+        f"m=video {video_port} {video_proto} {video_pt}",
+        f"a=rtpmap:{video_pt} {video_rtpmap or video_codec}",
+    ])
+    if video_fmtp:
+        lines.append(f"a=fmtp:{video_pt} {video_fmtp}")
+    offered_video_direction = (
+        video.description.direction or offer.direction or "sendrecv"
+    ).casefold()
+    video_direction = (
+        "recvonly"
+        if offered_video_direction == "sendonly"
+        else "sendrecv"
+    )
+    lines.append(f"a={video_direction}")
+    video_crypto = _crypto_attribute_for_media(video.description)
+    if video_crypto is not None:
+        lines.append(f"a=crypto:{video_crypto}")
 
     lines.append("")
     return "\r\n".join(lines)
@@ -407,6 +517,7 @@ class SipListener:
         *,
         port: int = 5061,
         transport: str = "tls",
+        media_profile: MediaProfile | None = None,
         on_ring: RingCallback | None = None,
         on_state_change: Callable[[str], None] | None = None,
         on_frame: FrameCallback | None = None,
@@ -420,6 +531,7 @@ class SipListener:
         self.domain = domain
         self.port = port
         self.transport = transport
+        self.media_profile = media_profile
         self._on_ring = on_ring
         self._on_state_change = on_state_change
         self._on_frame = on_frame
@@ -481,13 +593,24 @@ class SipListener:
 
             call_id = _header(frame.headers, "Call-ID")
             offer = parse_sdp(frame.body)
-            answer = _build_answer_sdp(
-                offer,
-                username=self.username,
-                media_ip=media_ip,
-                audio_port=audio_port,
-                video_port=video_port,
-            )
+            try:
+                answer = _build_answer_sdp(
+                    offer,
+                    username=self.username,
+                    media_ip=media_ip,
+                    audio_port=audio_port,
+                    video_port=video_port,
+                    media_profile=self.media_profile,
+                )
+            except ValueError:
+                await self._respond(
+                    self._writer,
+                    frame,
+                    488,
+                    "Not Acceptable Here",
+                )
+                self._notify_call_ended(call_id, "unsupported_media")
+                raise
             local_tag = uuid.uuid4().hex[:8]
             local_contact = (
                 f"<sip:{self.username}@{self._local_ip}:{self._local_port};"
@@ -519,23 +642,36 @@ class SipListener:
             dialog = _AcceptedDialog(call=accepted)
             self._ended_dialog_reasons.pop(call_id, None)
             self._accepted_dialogs[call_id] = dialog
-            await self._respond(
-                self._writer,
-                frame,
-                200,
-                "OK",
-                to_tag=local_tag,
-                extra_headers=[
-                    f"Contact: {local_contact}",
-                    (
-                        "Allow: INVITE, ACK, CANCEL, OPTIONS, MESSAGE, INFO, REFER, "
-                        "BYE, NOTIFY, PRACK, UPDATE, SUBSCRIBE"
-                    ),
-                    "Supported: replaces, outbound",
-                    "Content-Type: application/sdp",
-                ],
-                body=answer,
-            )
+            try:
+                await self._respond(
+                    self._writer,
+                    frame,
+                    200,
+                    "OK",
+                    to_tag=local_tag,
+                    extra_headers=[
+                        f"Contact: {local_contact}",
+                        (
+                            "Allow: INVITE, ACK, CANCEL, OPTIONS, MESSAGE, INFO, "
+                            "REFER, BYE, NOTIFY, PRACK, UPDATE, SUBSCRIBE"
+                        ),
+                        "Supported: replaces, outbound",
+                        "Content-Type: application/sdp",
+                    ],
+                    body=answer,
+                )
+            except asyncio.CancelledError:
+                self._finish_accepted_dialog(call_id, "answer_cancelled")
+                writer = self._writer
+                if writer is not None and not writer.is_closing():
+                    writer.close()
+                raise
+            except Exception:
+                self._finish_accepted_dialog(call_id, "answer_failed")
+                writer = self._writer
+                if writer is not None and not writer.is_closing():
+                    writer.close()
+                raise
             _LOGGER.info(
                 "[abb] Accepted incoming call station=%s call_id=%s "
                 "audio_port=%d video_port=%d",
@@ -548,19 +684,31 @@ class SipListener:
             await asyncio.wait_for(dialog.ack_event.wait(), timeout=3.0)
             accepted.ack_received = True
             _LOGGER.info("[abb] Incoming call ACK received call_id=%s", call_id)
+        except asyncio.CancelledError:
+            cleanup = asyncio.create_task(
+                self.hangup_accepted_call(call_id),
+                name="abb_cancelled_accept_cleanup",
+            )
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+            raise
         except asyncio.TimeoutError:
             _LOGGER.warning(
                 "[abb] Incoming call ACK not received within timeout call_id=%s; "
-                "continuing media setup",
+                "closing the unconfirmed dialog",
                 call_id,
             )
+            await self.hangup_accepted_call(call_id)
+            raise TimeoutError("incoming call was not confirmed by ACK")
         if dialog.ended_event.is_set():
             _LOGGER.warning(
                 "[abb] Incoming call ended while waiting for ACK call_id=%s reason=%s",
                 call_id,
                 dialog.end_reason,
             )
-            return None
+            raise RuntimeError("incoming call ended before media setup")
         accepted.ack_received = dialog.ack_received
         return accepted
 
@@ -576,7 +724,11 @@ class SipListener:
         """Send BYE for an incoming call previously accepted by this listener."""
         async with self._dialog_lock:
             dialog = self._accepted_dialogs.get(call_id)
-            if dialog is None or self._writer is None or self._writer.is_closing():
+            if dialog is None:
+                return
+            writer = self._writer
+            if writer is None or writer.is_closing():
+                self._finish_accepted_dialog(call_id, "local_cleanup")
                 return
             call = dialog.call
             target = call.remote_contact or call.caller_uri
@@ -596,7 +748,11 @@ class SipListener:
                 f"Contact: {call.local_contact}",
                 f"User-Agent: {USER_AGENT}",
             ]
-            await self._send_request(self._writer, "BYE", target, headers, "")
+            try:
+                await self._send_request(writer, "BYE", target, headers, "")
+            except Exception:
+                self._finish_accepted_dialog(call_id, "local_bye_failed")
+                raise
             self._finish_accepted_dialog(call_id, "local_bye")
             _LOGGER.info("[abb] Sent BYE for accepted incoming call %s", call_id)
 

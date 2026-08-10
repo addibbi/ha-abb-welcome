@@ -87,9 +87,24 @@ def test_encode_ignores_trailing_odd_byte() -> None:
     assert len(encoded) == 3
 
 
-def test_silence_constant_matches_zero_sample() -> None:
-    """The hard-coded silence byte equals the A-law encoding of sample 0."""
-    assert mp._PCMA_SILENCE_20MS == bytes([mp._linear16_to_pcma_sample(0)]) * 160
+def test_silence_payload_matches_zero_sample_for_both_profile_cadences() -> None:
+    """Both 10 ms and 20 ms talkback frames use canonical A-law silence."""
+
+    class _Sink:
+        def sendto(self, _data: bytes, _dest: tuple[str, int]) -> None:
+            pass
+
+    silence = mp._linear16_to_pcma_sample(0)
+    assert mp._PCMA_SILENCE_20MS == bytes([silence]) * 160
+    for samples_per_packet, packets_per_second in ((80, 100), (160, 50)):
+        sender = mp._PCMATalkSender(
+            _Sink(),
+            ("192.0.2.1", 4000),
+            samples_per_packet=samples_per_packet,
+            packet_rate=packets_per_second,
+        )
+        assert sender._silence_payload == bytes([silence]) * samples_per_packet
+        assert sender.interval == 1 / packets_per_second
 
 
 if __name__ == "__main__":
@@ -97,5 +112,5 @@ if __name__ == "__main__":
     test_encode_matches_reference_full_range()
     test_encode_matches_reference_varied_buffers()
     test_encode_ignores_trailing_odd_byte()
-    test_silence_constant_matches_zero_sample()
+    test_silence_payload_matches_zero_sample_for_both_profile_cadences()
     print(f"OK  numpy_fast_path={'yes' if mp._ALAW_LUT is not None else 'no (fallback)'}")

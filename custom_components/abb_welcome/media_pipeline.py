@@ -16,6 +16,8 @@ the SIP call, TEARDOWN the RTSP session.
 from __future__ import annotations
 
 import asyncio
+import base64
+import ipaddress
 import logging
 import math
 import secrets
@@ -26,13 +28,26 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .intercom_dialer import CallState, Door, IntercomDialer
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from .gateway_profile import MediaProfile
+from .intercom_dialer import (
+    CallState,
+    Door,
+    IntercomDialer,
+    MediaDescription,
+    ParsedSdp,
+)
+from .media_crypto import MediaCryptoError, parse_session_crypto
 
 _LOGGER = logging.getLogger(__name__)
 
 _KEEPALIVE_INTERVAL = 1.0
 _RTCP_INTERVAL = 5.0
+_KEYFRAME_REQUEST_INTERVAL = 0.5
+_MAX_KEYFRAME_REQUESTS = 20
 _PCMA_SILENCE_20MS = b"\xd5" * 160
+_SUPPORTED_RTP_PROTOCOLS = frozenset({"RTP/AVP", "RTP/AVPF"})
 
 
 def _build_rtp_keepalive(seq: int, pt: int = 0) -> bytes:
@@ -41,6 +56,23 @@ def _build_rtp_keepalive(seq: int, pt: int = 0) -> bytes:
 
 def _build_rtcp_pli(reporter: int, media: int) -> bytes:
     return struct.pack("!BBHII", 0x81, 206, 2, reporter, media)
+
+
+def _build_rtcp_fir(reporter: int, media: int, sequence: int) -> bytes:
+    """Build a PSFB Full Intra Request packet (RFC 5104 section 4.3.1)."""
+    return struct.pack(
+        "!BBHIIIBBBB",
+        0x84,
+        206,
+        4,
+        reporter & 0xFFFFFFFF,
+        0,
+        media & 0xFFFFFFFF,
+        sequence & 0xFF,
+        0,
+        0,
+        0,
+    )
 
 
 def _build_rtcp_rr(reporter: int, source: int, last_seq: int) -> bytes:
@@ -55,7 +87,7 @@ def _build_rtcp_rr(reporter: int, source: int, last_seq: int) -> bytes:
     )
 
 
-def _rtp_payload(data: bytes) -> bytes | None:
+def _rtp_payload_bounds(data: bytes) -> tuple[int, int] | None:
     if len(data) < 12 or (data[0] >> 6) != 2:
         return None
     cc = data[0] & 0x0F
@@ -75,7 +107,92 @@ def _rtp_payload(data: bytes) -> bytes | None:
         if padding == 0 or padding > end - offset:
             return None
         end -= padding
-    return data[offset:end]
+    return offset, end
+
+
+def _rtp_payload(data: bytes) -> bytes | None:
+    bounds = _rtp_payload_bounds(data)
+    if bounds is None:
+        return None
+    return data[bounds[0]:bounds[1]]
+
+
+def _decrypt_abb_payload(payload: bytes, key: bytes) -> bytes | None:
+    """Decrypt ABB's u16/AES-ECB payload envelope."""
+    if len(payload) < 18:
+        return None
+    clear_length = int.from_bytes(payload[:2], "big")
+    ciphertext = payload[2:]
+    if (
+        clear_length <= 0
+        or len(ciphertext) % 16 != 0
+        or clear_length > len(ciphertext)
+        or len(ciphertext) - clear_length > 15
+    ):
+        return None
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    padded_clear = decryptor.update(ciphertext) + decryptor.finalize()
+    if any(padded_clear[clear_length:]):
+        return None
+    return padded_clear[:clear_length]
+
+
+def _encrypt_abb_payload(clear: bytes, key: bytes) -> bytes:
+    """Wrap one clear payload in ABB's u16/AES-ECB envelope."""
+    if not clear or len(clear) > 0xFFFF:
+        raise ValueError("ABB AES payload must contain 1..65535 clear bytes")
+    padded_length = (len(clear) + 15) & ~15
+    padded_clear = clear + (b"\x00" * (padded_length - len(clear)))
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    ciphertext = encryptor.update(padded_clear) + encryptor.finalize()
+    return len(clear).to_bytes(2, "big") + ciphertext
+
+
+def _decrypt_abb_rtp(data: bytes, key: bytes) -> bytes | None:
+    """Remove the ABB AES wrapper while preserving the RTP header."""
+    bounds = _rtp_payload_bounds(data)
+    if bounds is None:
+        return None
+    start, end = bounds
+    clear = _decrypt_abb_payload(data[start:end], key)
+    if clear is None:
+        return None
+    # RTP-level padding, if present, belonged to the encrypted datagram and
+    # has already been excluded by ``bounds``.  The clear packet needs none.
+    header = bytes((data[0] & ~0x20,)) + data[1:start]
+    return header + clear
+
+
+def _decrypt_abb_video_rtp(data: bytes, key: bytes) -> bytes | None:
+    """Remove the ABB u16/AES-ECB wrapper from one video RTP payload."""
+    clear_packet = _decrypt_abb_rtp(data, key)
+    if clear_packet is None:
+        return None
+    clear = _rtp_payload(clear_packet)
+    if not clear:
+        return None
+    nal_type = clear[0] & 0x1F
+    if clear[0] & 0x80 or nal_type == 0 or nal_type >= 30:
+        return None
+    return clear_packet
+
+
+def _decrypt_abb_audio_rtp(
+    data: bytes,
+    key: bytes,
+    *,
+    expected_samples: int | None = None,
+) -> bytes | None:
+    """Remove the ABB u16/AES-ECB wrapper from one audio RTP payload."""
+    clear_packet = _decrypt_abb_rtp(data, key)
+    if clear_packet is None:
+        return None
+    payload = _rtp_payload(clear_packet)
+    if payload is None or (
+        expected_samples is not None and len(payload) != expected_samples
+    ):
+        return None
+    return clear_packet
 
 
 def _linear16_to_pcma_sample(sample: int) -> int:
@@ -136,7 +253,7 @@ def _encode_pcm16le_to_pcma(pcm: bytes) -> bytes:
 
 
 class _PCMATalkSender:
-    """Continuous PCMA RTP sender for the intercom talkback uplink."""
+    """PCMA RTP sender that stays silent until talkback is requested."""
 
     def __init__(
         self,
@@ -147,6 +264,7 @@ class _PCMATalkSender:
         samples_per_packet: int = 160,
         packet_rate: int = 50,
         max_queue_frames: int = 25,
+        encrypt_key: bytes | None = None,
     ) -> None:
         self.transport = transport
         self.dest = dest
@@ -154,6 +272,8 @@ class _PCMATalkSender:
         self.samples_per_packet = samples_per_packet
         self.interval = 1.0 / packet_rate
         self.max_queue_frames = max_queue_frames
+        self._encrypt_key = encrypt_key
+        self._silence_payload = b"\xd5" * samples_per_packet
         self.ssrc = secrets.randbits(32)
         self.seq = secrets.randbits(16)
         self.timestamp = secrets.randbits(32)
@@ -163,6 +283,8 @@ class _PCMATalkSender:
         self._queued_pcma: deque[bytes] = deque()
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        self._talk_started = asyncio.Event()
+        self._talk_generation = 0
         self.packets_sent = 0
         self.bytes_sent = 0
         self.frames_received = 0
@@ -193,12 +315,16 @@ class _PCMATalkSender:
             self._task = None
 
     def start_talk(self) -> None:
+        self._talk_generation += 1
         self.talking = True
         self._marker_next = True
+        self._talk_started.set()
 
     def stop_talk(self) -> None:
+        self._talk_generation += 1
         self.talking = False
         self._marker_next = False
+        self._talk_started.clear()
         self._pcm_buffer.clear()
         self._queued_pcma.clear()
 
@@ -228,21 +354,25 @@ class _PCMATalkSender:
         loop = asyncio.get_running_loop()
         next_at = loop.time()
         while not self._stop.is_set():
-            payload = _PCMA_SILENCE_20MS
+            if not self.talking:
+                await self._talk_started.wait()
+                next_at = loop.time()
+                continue
+
+            generation = self._talk_generation
+            payload = self._silence_payload
             marker = False
-            if self.talking:
-                if self._queued_pcma:
-                    payload = self._queued_pcma.popleft()
-                    marker = self._marker_next
-                    self._marker_next = False
-                    self.voice_packets_sent += 1
-                else:
-                    self.underrun_silence_packets += 1
-                    self.silence_packets_sent += 1
+            if self._queued_pcma:
+                payload = self._queued_pcma.popleft()
+                marker = self._marker_next
+                self._marker_next = False
+                self.voice_packets_sent += 1
             else:
+                self.underrun_silence_packets += 1
                 self.silence_packets_sent += 1
 
-            self._send_pcma(payload, marker=marker)
+            if self.talking and generation == self._talk_generation:
+                self._send_pcma(payload, marker=marker)
             next_at += self.interval
             sleep_for = next_at - loop.time()
             if sleep_for > 0:
@@ -263,9 +393,14 @@ class _PCMATalkSender:
             self.timestamp & 0xFFFFFFFF,
             self.ssrc & 0xFFFFFFFF,
         )
-        self.transport.sendto(header + payload, self.dest)
+        wire_payload = (
+            _encrypt_abb_payload(payload, self._encrypt_key)
+            if self._encrypt_key is not None
+            else payload
+        )
+        self.transport.sendto(header + wire_payload, self.dest)
         self.packets_sent += 1
-        self.bytes_sent += len(header) + len(payload)
+        self.bytes_sent += len(header) + len(wire_payload)
         self.seq = (self.seq + 1) & 0xFFFF
         self.timestamp = (self.timestamp + len(payload)) & 0xFFFFFFFF
 
@@ -282,6 +417,8 @@ class _PCMATalkSender:
             "dropped_frames": self.dropped_frames,
             "queue_frames": len(self._queued_pcma),
             "payload_type": self.payload_type,
+            "samples_per_packet": self.samples_per_packet,
+            "aes_wrapped": self._encrypt_key is not None,
             "ssrc": self.ssrc,
             "dest": f"{self.dest[0]}:{self.dest[1]}",
         }
@@ -305,6 +442,182 @@ def _alloc_udp(bind_ip: str) -> socket.socket:
     return s
 
 
+def _h264_parameter_sets(packet: bytes) -> tuple[bytes | None, bytes | None]:
+    """Return SPS/PPS NAL units found in one RTP packet."""
+    payload = _rtp_payload(packet)
+    if not payload:
+        return None, None
+    nal_type = payload[0] & 0x1F
+    if nal_type == 7:
+        return payload, None
+    if nal_type == 8:
+        return None, payload
+    if nal_type != 24:  # STAP-A
+        return None, None
+
+    sps: bytes | None = None
+    pps: bytes | None = None
+    pos = 1
+    while pos + 2 <= len(payload):
+        size = int.from_bytes(payload[pos:pos + 2], "big")
+        pos += 2
+        if size <= 0 or pos + size > len(payload):
+            return None, None
+        unit = payload[pos:pos + size]
+        pos += size
+        unit_type = unit[0] & 0x1F
+        if unit_type == 7:
+            sps = unit
+        elif unit_type == 8:
+            pps = unit
+    if pos != len(payload):
+        return None, None
+    return sps, pps
+
+
+def _h264_fmtp(sps: bytes, pps: bytes) -> str | None:
+    """Build an RFC 6184 fmtp from observed parameter sets."""
+    if len(sps) < 4 or not pps or (sps[0] & 0x1F) != 7 or (pps[0] & 0x1F) != 8:
+        return None
+    profile_level_id = sps[1:4].hex()
+    sprop = ",".join(
+        base64.b64encode(value).decode("ascii") for value in (sps, pps)
+    )
+    return (
+        f"packetization-mode=1;profile-level-id={profile_level_id};"
+        f"sprop-parameter-sets={sprop}"
+    )
+
+
+class MediaNegotiationError(RuntimeError):
+    """Raised when a media answer cannot be handled without guessing."""
+
+
+@dataclass(frozen=True, slots=True)
+class _NegotiatedMedia:
+    """Validated wire/public mapping for one SDP media leg."""
+
+    endpoint: tuple[str, int]
+    wire_payload_type: int
+    public_payload_type: int
+    codec: str
+    fmtp: str | None
+    crypto_key: bytes | None
+
+
+def _select_media(
+    description: MediaDescription,
+    *,
+    expected_codec: str,
+    public_payload_type: int,
+    allowed_directions: frozenset[str],
+    session_direction: str = "",
+) -> _NegotiatedMedia:
+    """Select exactly the supported codec and validate session crypto."""
+    if not description.connection_ip or not 0 < description.port <= 65535:
+        raise MediaNegotiationError(
+            f"{description.media} media has no usable endpoint"
+        )
+    if (description.proto or "").upper() not in _SUPPORTED_RTP_PROTOCOLS:
+        raise MediaNegotiationError(
+            f"{description.media} media uses an unsupported RTP protocol"
+        )
+    direction = (
+        description.direction or session_direction or "sendrecv"
+    ).casefold()
+    if direction not in allowed_directions:
+        raise MediaNegotiationError(
+            f"{description.media} media has incompatible direction {direction!r}"
+        )
+
+    selected_pt: int | None = None
+    selected_codec = ""
+    for payload_type in description.payload_types:
+        codec = description.rtpmap.get(payload_type, "")
+        if not codec and payload_type == 8:
+            codec = "PCMA/8000"
+        if codec.casefold() == expected_codec.casefold():
+            selected_pt = payload_type
+            selected_codec = codec
+            break
+    if selected_pt is None:
+        raise MediaNegotiationError(
+            f"{description.media} media did not negotiate {expected_codec}"
+        )
+
+    try:
+        crypto = parse_session_crypto(description.crypto)
+    except MediaCryptoError as err:
+        raise MediaNegotiationError(
+            f"{description.media} media crypto is invalid: {err}"
+        ) from err
+    return _NegotiatedMedia(
+        endpoint=(description.connection_ip, description.port),
+        wire_payload_type=selected_pt,
+        public_payload_type=public_payload_type,
+        codec=selected_codec,
+        fmtp=description.fmtp.get(selected_pt),
+        crypto_key=crypto.key if crypto is not None else None,
+    )
+
+
+def _negotiate_media(
+    answer: ParsedSdp | list[MediaDescription],
+    profile: MediaProfile,
+) -> tuple[_NegotiatedMedia, _NegotiatedMedia]:
+    """Return the single PCMA and H.264 legs or fail the session closed."""
+    if isinstance(answer, ParsedSdp):
+        if answer.crypto:
+            raise MediaNegotiationError("session-level crypto is unsupported")
+        descriptions = answer.medias
+        session_direction = answer.direction
+    else:
+        descriptions = answer
+        session_direction = ""
+    audio: _NegotiatedMedia | None = None
+    video: _NegotiatedMedia | None = None
+    for description in descriptions:
+        if not description.connection_ip or not description.port:
+            continue
+        if description.media == "audio":
+            if audio is not None:
+                raise MediaNegotiationError("multiple active audio media legs")
+            audio = _select_media(
+                description,
+                expected_codec=profile.audio_codec,
+                public_payload_type=profile.public_audio_payload_type,
+                allowed_directions=frozenset({"sendrecv"}),
+                session_direction=session_direction,
+            )
+        elif description.media == "video":
+            if video is not None:
+                raise MediaNegotiationError("multiple active video media legs")
+            video = _select_media(
+                description,
+                expected_codec=profile.video_codec,
+                public_payload_type=profile.public_video_payload_type,
+                allowed_directions=frozenset({"sendrecv", "sendonly"}),
+                session_direction=session_direction,
+            )
+    if audio is None or video is None:
+        missing = "audio" if audio is None else "video"
+        raise MediaNegotiationError(f"SDP answer has no supported {missing} leg")
+    return audio, video
+
+
+def _same_udp_source(
+    actual: tuple[str, int],
+    expected: tuple[str, int],
+) -> bool:
+    """Compare an RTP datagram source with its negotiated SDP endpoint."""
+    if int(actual[1]) != int(expected[1]):
+        return False
+    try:
+        return ipaddress.ip_address(actual[0]) == ipaddress.ip_address(expected[0])
+    except ValueError:
+        return actual[0].casefold() == expected[0].casefold()
+
+
 class _RTPProtocol(asyncio.DatagramProtocol):
     """Receive gateway RTP, optionally rewrite PT, hand off to publisher.
 
@@ -320,18 +633,46 @@ class _RTPProtocol(asyncio.DatagramProtocol):
         rewrite_pt: int | None,
         on_first_packet: Callable[[bytes], None] | None,
         label: str = "rtp",
+        decrypt_key: bytes | None = None,
+        decryptor: Callable[[bytes, bytes], bytes | None] = _decrypt_abb_video_rtp,
+        accepted_payload_types: frozenset[int] | set[int] | None = None,
+        expected_source: tuple[str, int] | None = None,
+        gate_until_sps: bool = False,
+        on_parameter_sets: Callable[[bytes, bytes], None] | None = None,
     ) -> None:
         self._on_packet = on_packet
         self._rewrite_pt = rewrite_pt
         self._on_first_packet = on_first_packet
         self.label = label
+        self._decrypt_key = decrypt_key
+        self._decryptor = decryptor
+        self._accepted_payload_types = (
+            frozenset(accepted_payload_types)
+            if accepted_payload_types is not None
+            else None
+        )
+        self._expected_source = expected_source
+        self._gate_until_sps = gate_until_sps
+        self._gate_open = not gate_until_sps
+        self._on_parameter_sets = on_parameter_sets
+        self.sps: bytes | None = None
+        self.pps: bytes | None = None
         self.transport: asyncio.DatagramTransport | None = None
         self.packets = 0
         self.bytes_received = 0
         self.last_seq = 0
         self.media_ssrc = 0
         self.payload_types: dict[int, int] = {}
+        self.dropped_payload_types: dict[int, int] = {}
+        self.dropped_sources = 0
+        self.invalid_rtp = 0
+        self.rtcp_packets = 0
+        self.pre_sps_dropped = 0
         self._rewrites = 0
+        self._decrypts = 0
+        self._decrypt_failures = 0
+        self._forwarded = 0
+        self._first_valid_seen = False
 
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:
         self.transport = transport
@@ -339,28 +680,115 @@ class _RTPProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         self.packets += 1
         self.bytes_received += len(data)
-        if len(data) >= 12:
-            pt = data[1] & 0x7F
-            self.payload_types[pt] = self.payload_types.get(pt, 0) + 1
-            self.last_seq = struct.unpack_from("!H", data, 2)[0]
-            if self.media_ssrc == 0:
-                self.media_ssrc = struct.unpack_from("!I", data, 8)[0]
-            if self._rewrite_pt is not None and pt != self._rewrite_pt:
-                marker = data[1] & 0x80
-                data = (
-                    bytes((data[0], marker | (self._rewrite_pt & 0x7F)))
-                    + data[2:]
+        if self._expected_source is not None and not _same_udp_source(
+            addr, self._expected_source
+        ):
+            self.dropped_sources += 1
+            if self.dropped_sources == 1:
+                _LOGGER.warning(
+                    "[abb] media: %s dropping RTP from an unexpected source",
+                    self.label,
                 )
-                self._rewrites += 1
-        if self.packets == 1 and self._on_first_packet is not None:
-            try:
-                self._on_first_packet(data)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("on_first_packet handler raised: %s", err)
+            return
+        if len(data) < 12 or data[0] >> 6 != 2:
+            self.invalid_rtp += 1
+            return
+        if 192 <= data[1] <= 223:
+            self.rtcp_packets += 1
+            return
+        if _rtp_payload_bounds(data) is None:
+            self.invalid_rtp += 1
+            return
+
+        incoming_pt = data[1] & 0x7F
+        self.payload_types[incoming_pt] = self.payload_types.get(incoming_pt, 0) + 1
+        if (
+            self._accepted_payload_types is not None
+            and incoming_pt not in self._accepted_payload_types
+        ):
+            count = self.dropped_payload_types.get(incoming_pt, 0) + 1
+            self.dropped_payload_types[incoming_pt] = count
+            if count == 1:
+                _LOGGER.info(
+                    "[abb] media: %s dropping unnegotiated payload type %d",
+                    self.label,
+                    incoming_pt,
+                )
+            return
+
+        if self._decrypt_key is not None:
+            clear = self._decryptor(data, self._decrypt_key)
+            if clear is None:
+                self._decrypt_failures += 1
+                if self._decrypt_failures == 1:
+                    _LOGGER.warning(
+                        "[abb] media: %s AES wrapper did not match RTP packet; "
+                        "dropping it",
+                        self.label,
+                    )
+                return
+            data = clear
+            self._decrypts += 1
+
+        if _rtp_payload_bounds(data) is None:
+            self.invalid_rtp += 1
+            return
+        self.last_seq = struct.unpack_from("!H", data, 2)[0]
+        if self.media_ssrc == 0:
+            self.media_ssrc = struct.unpack_from("!I", data, 8)[0]
+        if not self._first_valid_seen:
+            self._first_valid_seen = True
+            if self._on_first_packet is not None:
+                try:
+                    self._on_first_packet(data)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("on_first_packet handler raised: %s", err)
+
+        if self.label == "video":
+            previous = (self.sps, self.pps)
+            sps, pps = _h264_parameter_sets(data)
+            if sps is not None:
+                self.sps = sps
+            if pps is not None:
+                self.pps = pps
+            if (
+                previous != (self.sps, self.pps)
+                and self.sps is not None
+                and self.pps is not None
+                and self._on_parameter_sets is not None
+            ):
+                try:
+                    self._on_parameter_sets(self.sps, self.pps)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("on_parameter_sets handler raised: %s", err)
+            if not self._gate_open:
+                if self.sps is None:
+                    self.pre_sps_dropped += 1
+                    return
+                self._gate_open = True
+                _LOGGER.info(
+                    "[abb] media: %s SPS gate opened after dropping %d packet(s)",
+                    self.label,
+                    self.pre_sps_dropped,
+                )
+
+        if self._rewrite_pt is not None and incoming_pt != self._rewrite_pt:
+            marker = data[1] & 0x80
+            data = (
+                bytes((data[0], marker | (self._rewrite_pt & 0x7F)))
+                + data[2:]
+            )
+            self._rewrites += 1
+        self._forwarded += 1
         try:
             self._on_packet(data)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("on_packet handler raised: %s", err)
+
+    @property
+    def gate_open(self) -> bool:
+        """Return whether video is allowed past the SPS gate."""
+        return self._gate_open
 
     def error_received(self, exc: Exception) -> None:
         _LOGGER.debug("RTP datagram error: %s", exc)
@@ -384,9 +812,6 @@ class StreamSession:
       and via its WebRTC pipeline to the browser)
     """
 
-    VIDEO_SDP_PT = 96
-    AUDIO_SDP_PT = 8  # PCMA static PT — no rewrite needed.
-
     def __init__(
         self,
         *,
@@ -399,6 +824,7 @@ class StreamSession:
         on_call_ended: Callable[[str, str], None] | None = None,
         on_video_packet: Callable[[bytes], None] | None = None,
         on_audio_packet: Callable[[bytes], None] | None = None,
+        media_profile: MediaProfile,
     ) -> None:
         self._dialer = dialer
         self._door = door
@@ -409,6 +835,7 @@ class StreamSession:
         self._on_call_ended = on_call_ended
         self._on_video_packet = on_video_packet
         self._on_audio_packet = on_audio_packet
+        self._media_profile = media_profile
 
         self._media_ip = ""
         self._video_sock: socket.socket | None = None
@@ -423,16 +850,24 @@ class StreamSession:
         self._incoming_end_task: asyncio.Task | None = None
         self._outbound_end_task: asyncio.Task | None = None
         self._endpoints = _MediaEndpoints(None, None)
-        self._video_codec = "H264/90000"
+        self._video_codec = media_profile.video_codec
         self._video_fmtp: str | None = None
-        self._remote_audio_pt = 8
-        self._remote_video_pt = 102
+        self._video_sps: bytes | None = None
+        self._video_pps: bytes | None = None
+        self._video_decrypt_key: bytes | None = None
+        self._audio_decrypt_key: bytes | None = None
+        self._remote_audio_pt = media_profile.public_audio_payload_type
+        self._remote_video_pt = media_profile.public_video_payload_type
         self._talk_sender: _PCMATalkSender | None = None
 
         self._stop = asyncio.Event()
+        self._close_lock = asyncio.Lock()
         self._keepalive_task: asyncio.Task | None = None
         self._rtcp_task: asyncio.Task | None = None
         self._stats_task: asyncio.Task | None = None
+        self._keyframe_task: asyncio.Task | None = None
+        self._fir_sequence = 0
+        self._open_generation = 0
 
     @property
     def active(self) -> bool:
@@ -466,8 +901,31 @@ class StreamSession:
         self._on_audio_packet = on_audio
 
     async def open(self) -> None:
+        """Open one media session and roll every partial failure back."""
+        async with self._close_lock:
+            if self.active:
+                return
+            self._open_generation += 1
+            try:
+                await self._open()
+            except asyncio.CancelledError:
+                cleanup = asyncio.create_task(
+                    self._close(),
+                    name=f"abb_cancelled_open_cleanup_{self._door.station_id}",
+                )
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                raise
+            except Exception:
+                await self._close()
+                raise
+
+    async def _open(self) -> None:
         """Dial gateway and start receiving RTP."""
         loop = asyncio.get_running_loop()
+        self._stop.clear()
         self._accepted_incoming_call_id = None
         self._accepted_incoming_ack_received = None
 
@@ -543,43 +1001,35 @@ class StreamSession:
                     switch_body, err,
                 )
 
-        for m in call.answer.medias:
-            _LOGGER.info(
-                "[abb] media: %s SDP answer camera_index=%s media=%s ip=%s "
-                "port=%d pts=%s rtpmap=%s direction=%s",
-                self._door.name,
-                self._camera_index if self._camera_index is not None else "default",
-                m.media, m.connection_ip, m.port,
-                m.payload_types, m.rtpmap, m.direction,
-            )
-            if m.media == "audio" and m.connection_ip and m.port:
-                if m.payload_types:
-                    self._remote_audio_pt = (
-                        8
-                        if 8 in m.payload_types
-                        else m.payload_types[0]
-                    )
-                self._endpoints = _MediaEndpoints(
-                    audio=(m.connection_ip, m.port),
-                    video=self._endpoints.video,
-                )
-            elif m.media == "video" and m.connection_ip and m.port:
-                if m.payload_types:
-                    self._remote_video_pt = next(
-                        (
-                            pt for pt in m.payload_types
-                            if "H264" in m.rtpmap.get(pt, "").upper()
-                        ),
-                        m.payload_types[0],
-                    )
-                self._endpoints = _MediaEndpoints(
-                    audio=self._endpoints.audio,
-                    video=(m.connection_ip, m.port),
-                )
-                if m.payload_types:
-                    pt = m.payload_types[0]
-                    self._video_codec = m.rtpmap.get(pt, self._video_codec)
-                    self._video_fmtp = m.fmtp.get(pt)
+        negotiated_audio, negotiated_video = _negotiate_media(
+            call.answer,
+            self._media_profile,
+        )
+        self._endpoints = _MediaEndpoints(
+            audio=negotiated_audio.endpoint,
+            video=negotiated_video.endpoint,
+        )
+        self._remote_audio_pt = negotiated_audio.wire_payload_type
+        self._remote_video_pt = negotiated_video.wire_payload_type
+        self._audio_decrypt_key = negotiated_audio.crypto_key
+        self._video_decrypt_key = negotiated_video.crypto_key
+        self._video_codec = negotiated_video.codec
+        if (
+            negotiated_video.fmtp
+            and (self._video_sps is None or self._video_pps is None)
+        ):
+            self._video_fmtp = negotiated_video.fmtp
+        _LOGGER.info(
+            "[abb] media: negotiated PCMA pt=%d->%d encrypted=%s and "
+            "H264 pt=%d->%d encrypted=%s for %s",
+            negotiated_audio.wire_payload_type,
+            negotiated_audio.public_payload_type,
+            negotiated_audio.crypto_key is not None,
+            negotiated_video.wire_payload_type,
+            negotiated_video.public_payload_type,
+            negotiated_video.crypto_key is not None,
+            self._door.name,
+        )
 
         def _video_first(data: bytes) -> None:
             _LOGGER.info(
@@ -589,18 +1039,26 @@ class StreamSession:
                 self._camera_index if self._camera_index is not None else "default",
                 len(data),
             )
+            if self._video_transport is None and self._video_proto is not None:
+                self._video_transport = self._video_proto.transport
             if self._endpoints.video and self._video_transport:
                 ssrc = (
                     struct.unpack_from("!I", data, 8)[0]
                     if len(data) >= 12 else 0
                 )
-                try:
-                    self._video_transport.sendto(
-                        _build_rtcp_pli(0xCAFEBABE, ssrc),
-                        self._endpoints.video,
+                self._send_keyframe_feedback(
+                    ssrc,
+                    include_fir=self._media_profile.request_keyframes_until_sps,
+                )
+                if (
+                    self._media_profile.request_keyframes_until_sps
+                    and self._keyframe_task is None
+                ):
+                    generation = self._open_generation
+                    self._keyframe_task = asyncio.create_task(
+                        self._keyframe_request_loop(generation),
+                        name=f"abb_keyframe_{self._door.station_id}",
                     )
-                except OSError:
-                    pass
 
         def _on_video(packet: bytes) -> None:
             cb = self._on_video_packet
@@ -614,9 +1072,16 @@ class StreamSession:
 
         self._video_proto = _RTPProtocol(
             on_packet=_on_video,
-            rewrite_pt=self.VIDEO_SDP_PT,
+            rewrite_pt=negotiated_video.public_payload_type,
             on_first_packet=_video_first,
             label="video",
+            decrypt_key=self._video_decrypt_key,
+            accepted_payload_types=self._media_profile.accepted_video_payload_types(
+                negotiated_video.wire_payload_type
+            ),
+            expected_source=negotiated_video.endpoint,
+            gate_until_sps=self._media_profile.gate_until_sps,
+            on_parameter_sets=self._cache_h264_parameters,
         )
         self._video_transport, _ = await loop.create_datagram_endpoint(
             lambda: self._video_proto, sock=self._video_sock
@@ -624,21 +1089,27 @@ class StreamSession:
 
         self._audio_proto = _RTPProtocol(
             on_packet=_on_audio,
-            rewrite_pt=None,
+            rewrite_pt=negotiated_audio.public_payload_type,
             on_first_packet=None,
             label="audio",
+            decrypt_key=self._audio_decrypt_key,
+            decryptor=lambda packet, key: _decrypt_abb_audio_rtp(
+                packet,
+                key,
+                expected_samples=self._media_profile.samples_per_packet,
+            ),
+            accepted_payload_types=self._media_profile.accepted_audio_payload_types(
+                negotiated_audio.wire_payload_type
+            ),
+            expected_source=negotiated_audio.endpoint,
         )
         self._audio_transport, _ = await loop.create_datagram_endpoint(
             lambda: self._audio_proto, sock=self._audio_sock
         )
 
-        # Punch audio with PCMA PT (8) and video with H.264 PT (102) so
-        # the gateway recognises them as legitimate media flows.
-        # Keepalives later in ``_keepalive_loop`` use the same PTs.
-        if self._endpoints.audio:
-            await self._punch(
-                self._audio_transport, self._endpoints.audio, pt=self._remote_audio_pt
-            )
+        # Punch only the video leg.  Audio starts with the first explicit
+        # talkback packet; sending even nominal PCMA silence can audibly open
+        # the outdoor station's amplifier while a user is only watching video.
         if self._endpoints.video:
             await self._punch(
                 self._video_transport, self._endpoints.video, pt=self._remote_video_pt
@@ -649,17 +1120,22 @@ class StreamSession:
                 self._audio_transport,
                 self._endpoints.audio,
                 payload_type=self._remote_audio_pt,
+                samples_per_packet=self._media_profile.samples_per_packet,
+                packet_rate=self._media_profile.packets_per_second,
+                encrypt_key=self._audio_decrypt_key,
             )
             await self._talk_sender.start()
             _LOGGER.info(
-                "[abb] media: talkback RTP leg ready for %s -> %s:%d pt=%d",
+                "[abb] media: talkback RTP leg ready for %s -> %s:%d pt=%d "
+                "samples_per_packet=%d aes_wrapped=%s",
                 self._door.name,
                 self._endpoints.audio[0],
                 self._endpoints.audio[1],
                 self._remote_audio_pt,
+                self._talk_sender.samples_per_packet,
+                self._audio_decrypt_key is not None,
             )
 
-        self._stop.clear()
         self._keepalive_task = asyncio.create_task(
             self._keepalive_loop(),
             name=f"abb_keepalive_{self._door.station_id}",
@@ -672,6 +1148,81 @@ class StreamSession:
             self._stats_loop(),
             name=f"abb_stats_{self._door.station_id}",
         )
+
+    def _cache_h264_parameters(
+        self,
+        sps: bytes | None,
+        pps: bytes | None,
+    ) -> None:
+        """Cache validated in-band parameter sets without logging their bytes."""
+        if sps is not None:
+            self._video_sps = sps
+        if pps is not None:
+            self._video_pps = pps
+        if self._video_sps is None or self._video_pps is None:
+            return
+        fmtp = _h264_fmtp(self._video_sps, self._video_pps)
+        if fmtp is None or fmtp == self._video_fmtp:
+            return
+        self._video_fmtp = fmtp
+        _LOGGER.info(
+            "[abb] media: cached H.264 parameters for %s "
+            "profile_level_id=%s sps_bytes=%d pps_bytes=%d",
+            self._door.name,
+            self._video_sps[1:4].hex(),
+            len(self._video_sps),
+            len(self._video_pps),
+        )
+
+    def _observe_h264_parameters(self, packet: bytes) -> None:
+        """Compatibility helper used by focused packet-parser tests."""
+        sps, pps = _h264_parameter_sets(packet)
+        self._cache_h264_parameters(sps, pps)
+
+    def _send_keyframe_feedback(self, media_ssrc: int, *, include_fir: bool) -> None:
+        """Request a decodable H.264 boundary from the negotiated endpoint."""
+        if (
+            not media_ssrc
+            or self._video_transport is None
+            or self._endpoints.video is None
+        ):
+            return
+        packets = [_build_rtcp_pli(0xCAFEBABE, media_ssrc)]
+        if include_fir:
+            packets.append(
+                _build_rtcp_fir(0xCAFEBABE, media_ssrc, self._fir_sequence)
+            )
+            self._fir_sequence = (self._fir_sequence + 1) & 0xFF
+        for packet in packets:
+            try:
+                self._video_transport.sendto(packet, self._endpoints.video)
+            except OSError:
+                return
+
+    async def _keyframe_request_loop(self, generation: int) -> None:
+        """Send bounded PLI/FIR retries until the session observes SPS."""
+        try:
+            for _attempt in range(_MAX_KEYFRAME_REQUESTS):
+                try:
+                    await asyncio.wait_for(
+                        self._stop.wait(),
+                        timeout=_KEYFRAME_REQUEST_INTERVAL,
+                    )
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                if generation != self._open_generation:
+                    return
+                video = self._video_proto
+                if video is None or video.gate_open:
+                    return
+                self._send_keyframe_feedback(
+                    video.media_ssrc,
+                    include_fir=True,
+                )
+        finally:
+            if self._keyframe_task is asyncio.current_task():
+                self._keyframe_task = None
 
     def _start_incoming_end_watcher(self, call_id: str) -> None:
         listener = self._incoming_listener
@@ -752,9 +1303,12 @@ class StreamSession:
         if listener is None or not station_id:
             return None
         pending_call_for_station = getattr(listener, "pending_call_for_station", None)
-        if (
+        had_pending_call = bool(
             callable(pending_call_for_station)
             and pending_call_for_station(station_id)
+        )
+        if (
+            had_pending_call
             and self._pickup_allowed is not None
             and not self._pickup_allowed()
         ):
@@ -778,13 +1332,17 @@ class StreamSession:
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception(
                 "[abb] media: failed to accept incoming call for door=%s "
-                "station=%s: %s",
+                "station=%s; refusing an outbound fallback: %s",
                 self._door.name,
                 station_id,
                 err,
             )
-            return None
+            raise RuntimeError("incoming ABB media call could not be accepted") from err
         if accepted is None:
+            if had_pending_call:
+                raise RuntimeError(
+                    "pending ABB media call disappeared before it was accepted"
+                )
             return None
         self._accepted_incoming_call_id = accepted.call_id
         self._accepted_incoming_ack_received = accepted.ack_received
@@ -802,15 +1360,27 @@ class StreamSession:
         )
 
     async def close(self) -> None:
+        """Close idempotently even when SIP and RTSP teardown race."""
+        async with self._close_lock:
+            await self._close()
+
+    async def _close(self) -> None:
         current_task = asyncio.current_task()
+        self._open_generation += 1
         _LOGGER.info(
             "[abb] media: closing stream for %s "
-            "camera_index=%s (video_pkts=%d audio_pkts=%d rewrites=%d)",
+            "camera_index=%s (video_pkts=%d audio_pkts=%d video_rewrites=%d "
+            "video_decrypts=%d video_decrypt_failures=%d audio_decrypts=%d "
+            "audio_decrypt_failures=%d)",
             self._door.name,
             self._camera_index if self._camera_index is not None else "default",
             self._video_proto.packets if self._video_proto else 0,
             self._audio_proto.packets if self._audio_proto else 0,
             self._video_proto._rewrites if self._video_proto else 0,
+            self._video_proto._decrypts if self._video_proto else 0,
+            self._video_proto._decrypt_failures if self._video_proto else 0,
+            self._audio_proto._decrypts if self._audio_proto else 0,
+            self._audio_proto._decrypt_failures if self._audio_proto else 0,
         )
         if (
             self._incoming_end_task is not None
@@ -834,7 +1404,12 @@ class StreamSession:
         self._outbound_end_task = None
 
         self._stop.set()
-        for t in (self._keepalive_task, self._rtcp_task, self._stats_task):
+        for t in (
+            self._keepalive_task,
+            self._rtcp_task,
+            self._stats_task,
+            self._keyframe_task,
+        ):
             if t is not None:
                 t.cancel()
                 try:
@@ -842,6 +1417,7 @@ class StreamSession:
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
         self._keepalive_task = self._rtcp_task = self._stats_task = None
+        self._keyframe_task = None
 
         if self._talk_sender is not None:
             await self._talk_sender.stop()
@@ -850,6 +1426,12 @@ class StreamSession:
         for tr in (self._video_transport, self._audio_transport):
             if tr is not None:
                 tr.close()
+        for media_socket in (self._video_sock, self._audio_sock):
+            if media_socket is not None:
+                try:
+                    media_socket.close()
+                except OSError:
+                    pass
         self._video_transport = self._audio_transport = None
         self._video_sock = self._audio_sock = None
         self._video_proto = self._audio_proto = None
@@ -875,6 +1457,8 @@ class StreamSession:
             self._accepted_incoming_ack_received = None
 
         self._endpoints = _MediaEndpoints(None, None)
+        self._video_decrypt_key = None
+        self._audio_decrypt_key = None
 
     def start_talkback(self) -> dict[str, Any]:
         sender = self._talk_sender
@@ -912,9 +1496,13 @@ class StreamSession:
         duration_ms = max(100, min(int(duration_ms), 5000))
         frequency_hz = max(100, min(int(frequency_hz), 3000))
         amplitude = max(0.0, min(float(amplitude), 1.0))
-        sample_rate = 8000
-        samples_per_frame = 160
-        frames = max(1, duration_ms // 20)
+        sample_rate = self._media_profile.audio_clock_rate
+        samples_per_frame = self._media_profile.samples_per_packet
+        packet_interval = 1.0 / self._media_profile.packets_per_second
+        frames = max(
+            1,
+            math.ceil(duration_ms * self._media_profile.packets_per_second / 1000),
+        )
 
         sender.start_talk()
         try:
@@ -932,7 +1520,7 @@ class StreamSession:
                         2, "little", signed=True
                     )
                 sender.feed_pcm16le(bytes(frame))
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(packet_interval)
             await sender.drain()
         finally:
             sender.stop_talk()
@@ -1009,13 +1597,18 @@ class StreamSession:
             ap = self._audio_proto
             _LOGGER.info(
                 "[abb] media stats %s camera_index=%s: video pkts=%d pts=%s "
-                "rewrites=%d audio pkts=%d",
+                "video_rewrites=%d video_decrypts=%d video_decrypt_failures=%d "
+                "audio_pkts=%d audio_decrypts=%d audio_decrypt_failures=%d",
                 self._door.name,
                 self._camera_index if self._camera_index is not None else "default",
                 vp.packets if vp else 0,
                 dict(vp.payload_types) if vp else {},
                 vp._rewrites if vp else 0,
+                vp._decrypts if vp else 0,
+                vp._decrypt_failures if vp else 0,
                 ap.packets if ap else 0,
+                ap._decrypts if ap else 0,
+                ap._decrypt_failures if ap else 0,
             )
             if self._talk_sender is not None:
                 _LOGGER.info(

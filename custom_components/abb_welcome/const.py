@@ -45,6 +45,11 @@ DEFAULT_LAN_RTSP_PORT_PICK_ATTEMPTS = 100
 CONF_ALLOW_PICKUP = "allow_pickup"
 DEFAULT_ALLOW_PICKUP = True
 
+# Diagnostic kill switch for publishing the station's inbound audio track.
+# It never changes SIP/media negotiation or enables/disables talkback.
+CONF_PANEL_AUDIO = "panel_audio"
+DEFAULT_PANEL_AUDIO = True
+
 # Per-integration option: which unlock strategy to use.
 #   hybrid   — fast plain MESSAGE for the first outdoor station, INVITE-then-MESSAGE for the rest.
 #              Tested working on the reference gateway; lowest latency on the main door.

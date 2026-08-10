@@ -17,27 +17,29 @@ against the gateway on your local network.
   the integration approves itself via the gateway's local web admin.
 - **ABB Welcome M22401-W Wi-Fi Indoor Station** — pairing happens entirely in
   the Home Assistant UI: add the integration, choose *ABB Welcome M22401-W*,
-  enter your MyBuildings credentials and the station's IP, then pick the
-  station from the discovered list. The tested station grants its ACL
-  implicitly; it has no local admin CGI and does not show a touchscreen or app
-  approval prompt.
+  enter your MyBuildings credentials and the station's IP, pick your station
+  from the discovered list, and finish the flow. On this station, pairing
+  approval is implicit: the ACL is granted on the first portal poll without a
+  confirmation in the app or on the panel.
   Feature rollout on this hardware is staged and each capability is enabled
-  only after verification: this stage supports cloud event history, doorbell
-  screenshots (30-second cloud polling), and realtime local SIP ring detection.
-  Live media, talkback and door unlock land in subsequent stages.
-  Notes users must know: each setup attempt registers one MyBuildings client —
-  an abandoned setup leaves a client that can only be removed from the ABB
-  Welcome app; the station exposes no admin CGI, so the door list comes
-  from the pairing ACL and safely learns a missing outdoor station after a
-  validated SIP dialog ends (the `refresh_doors` service is a no-op for this
-  hardware); when Home Assistant runs in Docker, use host networking for
-  realtime SIP, because the SIP Contact header advertises the container address
-  otherwise.
+  only after verification: cloud event history and doorbell screenshots
+  (30-second cloud polling), realtime SIP ring detection, live H.264/PCMA media
+  and explicit push-to-talk are supported. Door unlock remains disabled pending
+  its independent safety stage.
+  Notes users must know: starting a new enrollment registers one MyBuildings
+  client — an abandoned setup leaves a client that can only be removed from the
+  ABB Welcome app; the station exposes no admin CGI, so the door list comes from
+  the pairing ACL and safely learns a missing outdoor station after a validated
+  SIP dialog ends (the `refresh_doors` service is a no-op for this hardware);
+  when Home Assistant runs in Docker, use host networking for realtime SIP,
+  because the SIP Contact header advertises the container address otherwise.
 
-The M22401 pairing and missing-door discovery build on protocol observations
-from [asiersan's fork][asiersan-fork] and the discussion in [upstream issue
-#18][issue-18]. The implementation here keeps model behavior behind gateway
-profiles and validates/persists learned stations without a forced reload.
+The M22401 pairing, missing-door discovery, negotiated-payload filtering, SPS
+gate, PLI/FIR keyframe requests and `panel_audio` diagnostic option build on
+protocol observations from [asiersan's fork][asiersan-fork] and the discussion
+in [upstream issue #18][issue-18]. The implementation here keeps model behavior
+behind gateway profiles, validates crypto and learned stations fail-closed, and
+persists topology after the dialog without a forced reload.
 
 For Apple Home / HomeKit, use the companion
 [ABB HA Doorbell Scrypted plugin][scrypted-bridge]. The Scrypted plugin imports
@@ -289,6 +291,13 @@ Manual stream:
 3. HA dials the selected station and passes H.264 video plus PCMA/G.711 audio to
    go2rtc/WebRTC and to Scrypted/HomeKit.
 
+M22401-W negotiates a device-specific AES envelope for its RTP payloads. If an
+SDP media leg advertises crypto, the integration accepts exactly one supported
+suite with one 16-byte inline key, validates the envelope length and padding,
+and decrypts it locally. Malformed or unsupported crypto aborts the media
+session; it never falls back to plaintext. The WebRTC profile and parameter
+sets are derived from the negotiated H.264 payload and in-band SPS/PPS.
+
 Turning off `switch.<gateway>_streaming_enabled` immediately disarms streaming
 and closes active stream sessions.
 
@@ -319,7 +328,7 @@ are mainly intended for the Scrypted plugin.
 
 The audio format for `talk_pcm16le` is base64-encoded 8 kHz mono signed 16-bit
 little-endian PCM. HA converts it to continuous PCMA/G.711 A-law RTP on the
-active call's audio leg. Idle talkback sends silence continuously, and voice
+active call's audio leg. Idle talkback sends no RTP audio, and voice
 frames are queued into the same RTP sequence.
 
 Scrypted assigns a per-client `talkback_session_id` so stale clients cannot stop
@@ -360,8 +369,7 @@ uses that event to refresh its station list and RTSP URLs.
   `station_id`.
 - `abb_welcome.talk_start` - start sending queued microphone audio on the active
   stream.
-- `abb_welcome.talk_stop` - stop voice audio and return the talkback leg to
-  silence.
+- `abb_welcome.talk_stop` - stop voice audio and suspend the talkback RTP leg.
 - `abb_welcome.talk_pcm16le` - queue base64 PCM16LE microphone audio.
 - `abb_welcome.talk_tone` - send a short generated tone for testing.
 - `abb_welcome.export_credentials` - export stored SIP/gateway credentials to a
@@ -404,6 +412,9 @@ Options:
 - **Preferred LAN RTSP proxy port**: tried first; HA falls back to another free
   port if it is occupied.
 - **Allow pickup from streams**: default for the `Allow pickup` switch.
+- **Publish door station audio on the local stream**: diagnostic M22401-W kill
+  switch for inbound panel audio. It does not change SIP negotiation, AES,
+  talkback availability or packet cadence.
 
 ### Unlock Strategy
 
@@ -449,7 +460,9 @@ works with **Fast**, you can leave it there for the lowest-latency setup.
 - **ABB M22401-W Wi-Fi Indoor Station**, system type
   `m22401_wifi_station`, one outdoor station: UI pairing, implicit ACL grant,
   persistent SIP registration and realtime ring were verified on hardware.
-  Media, talkback and unlock are documented with their respective later stages.
+  Media and talkback are covered by the offline protocol and regression suite;
+  this refactoring performed no new stream or microphone action on the panel.
+  Unlock remains disabled until its independent safety stage.
 
 Reports for other models and firmware versions are welcome.
 

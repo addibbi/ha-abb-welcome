@@ -54,7 +54,7 @@ def test_mrange_capabilities_are_nonempty_typed_and_immutable() -> None:
     assert not hasattr(profile.capabilities, "add")
 
 
-def test_m22401_profile_exposes_verified_pr3_runtime_capabilities() -> None:
+def test_m22401_profile_exposes_verified_runtime_capabilities() -> None:
     profile = gateway_profile.get_gateway_profile(M22401_KIND)
 
     assert profile.name == "ABB Welcome M22401-W"
@@ -70,6 +70,7 @@ def test_m22401_profile_exposes_verified_pr3_runtime_capabilities() -> None:
             gateway_profile.GatewayCapability.REALTIME_RING,
             gateway_profile.GatewayCapability.VIDEO_STREAM,
             gateway_profile.GatewayCapability.TALKBACK,
+            gateway_profile.GatewayCapability.UNLOCK,
             gateway_profile.GatewayCapability.PICKUP_CONTROL,
             gateway_profile.GatewayCapability.INVITE_DOOR_DISCOVERY,
             gateway_profile.GatewayCapability.PANEL_AUDIO_DIAGNOSTIC,
@@ -120,8 +121,9 @@ def test_profiles_declare_pairing_runtime_door_unlock_and_media_adapters() -> No
     assert not m22401.runtime_factory.create_legacy_sip_client
     assert (
         m22401.unlock_adapter
-        is gateway_profile.UnlockAdapterType.UNAVAILABLE
+        is gateway_profile.UnlockAdapterType.M22401_DIALOG
     )
+    assert m22401.runtime_factory.create_outbound_dialer
     assert m22401.media_profile == gateway_profile.MediaProfile(
         key="m22401_h264_pcma",
         audio_clock_rate=8000,

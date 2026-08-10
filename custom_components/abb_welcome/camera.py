@@ -284,25 +284,10 @@ async def async_setup_entry(
     data["camera_count_door_handler"] = _on_listener_camera_count_for_door
     data["camera_count_handler"] = _on_listener_camera_count
 
-    dialer = IntercomDialer(
-        host=gw_ip,
-        username=sip_user,
-        password=sip_pass,
-        domain=sip_domain,
-        on_camera_count=_on_camera_count_detected,
-    )
-    data["intercom_dialer"] = dialer
-    runtime.intercom_dialer = dialer
-
-    async def _close_dialer(*_args) -> None:
-        await dialer.close()
-
-    async def _close_stream_coordinators(*_args) -> None:
-        for coordinator in list(stream_coordinators.values()):
-            await coordinator.force_close()
-
-    entry.async_on_unload(_close_stream_coordinators)
-    entry.async_on_unload(_close_dialer)
+    dialer: IntercomDialer | None = runtime.intercom_dialer
+    if dialer is None:
+        return
+    dialer.set_camera_count_callback(_on_camera_count_detected)
 
     cameras: list[Camera] = []
     for raw in raw_doors:

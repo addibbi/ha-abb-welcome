@@ -29,6 +29,7 @@ import ssl
 import time
 import uuid
 import warnings
+from asyncio import timeout as async_timeout
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -46,6 +47,9 @@ _LOGGER = logging.getLogger(__name__)
 # value to leave headroom for jitter / retries.
 DEFAULT_EXPIRES = 600
 REFRESH_MARGIN = 60
+SIP_CONNECT_TIMEOUT = 10.0
+SIP_WRITE_TIMEOUT = 5.0
+SIP_CLOSE_TIMEOUT = 2.0
 
 # Reconnect backoff steps (seconds) used after unexpected disconnects.
 RECONNECT_BACKOFF = (2, 5, 10, 30, 60)
@@ -92,21 +96,27 @@ class AcceptedIncomingCall:
 @dataclass
 class _AcceptedDialog:
     call: AcceptedIncomingCall
+    route_set: tuple[str, ...] = ()
+    next_local_cseq: int = 1
     ack_received: bool = False
     ack_event: asyncio.Event = field(default_factory=asyncio.Event)
+    action_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     ended_event: asyncio.Event = field(default_factory=asyncio.Event)
     end_reason: str = ""
+    action_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 RingCallback = Callable[[IncomingCall], Awaitable[None] | None]
 FrameCallback = Callable[[dict[str, Any]], None]
 CallEndedCallback = Callable[[str, str], None]
+TransactionKey = tuple[str, int, str]
 
 _SDES_INLINE_RE = re.compile(r"(?i)(inline:)[A-Za-z0-9+/=_-]+")
 _AUTHORIZATION_LINE_RE = re.compile(
     r"(?im)^(Authorization|Proxy-Authorization):[^\r\n]*"
 )
 _SENSITIVE_SIP_HEADERS = {"authorization", "proxy-authorization"}
+_DIALOG_STATION_ID_RE = re.compile(r"^[A-Za-z0-9_.+\-]{1,64}$")
 
 
 def _redact_sip_text(value: str) -> str:
@@ -249,6 +259,102 @@ def _cseq_number(value: str) -> int:
         return int(value.split()[0])
     except (IndexError, ValueError):
         return 1
+
+
+def _transaction_key(
+    headers: list[tuple[str, str]],
+) -> TransactionKey | None:
+    """Return the exact key for a response or client transaction."""
+    call_id = _header(headers, "Call-ID").strip()
+    parts = _header(headers, "CSeq").split()
+    if not call_id or len(parts) != 2:
+        return None
+    try:
+        cseq = int(parts[0])
+    except ValueError:
+        return None
+    if cseq < 0 or not parts[1]:
+        return None
+    return call_id, cseq, parts[1].upper()
+
+
+def _split_route_values(value: str) -> list[str]:
+    """Split SIP routes without treating commas inside ``<...>`` as separators."""
+    values: list[str] = []
+    start = 0
+    angle_depth = 0
+    quoted = False
+    escaped = False
+    for pos, char in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quoted:
+            escaped = True
+            continue
+        if char == '"':
+            quoted = not quoted
+            continue
+        if quoted:
+            continue
+        if char == "<":
+            angle_depth += 1
+        elif char == ">" and angle_depth:
+            angle_depth -= 1
+        elif char == "," and angle_depth == 0:
+            item = value[start:pos].strip()
+            if item:
+                values.append(item)
+            start = pos + 1
+    item = value[start:].strip()
+    if item:
+        values.append(item)
+    return values
+
+
+def _record_route_set(headers: list[tuple[str, str]]) -> tuple[str, ...]:
+    routes: list[str] = []
+    for value in _all_headers(headers, "Record-Route"):
+        routes.extend(_split_route_values(value))
+    return tuple(routes)
+
+
+def _dialog_target_and_routes(
+    remote_target: str,
+    route_set: tuple[str, ...],
+) -> tuple[str, list[str]]:
+    """Build loose- or strict-routed request URI and Route headers."""
+    if not route_set:
+        return remote_target, []
+    first_uri = _contact_uri(route_set[0])
+    if re.search(r"(?:^|;)lr(?:[;?>]|$)", first_uri, re.IGNORECASE):
+        return remote_target, [f"Route: {route}" for route in route_set]
+    return first_uri, [
+        *(f"Route: {route}" for route in route_set[1:]),
+        f"Route: <{remote_target}>",
+    ]
+
+
+def _request_matches_dialog(
+    frame: _SipFrame,
+    dialog: _AcceptedDialog,
+    *,
+    method: str,
+) -> bool:
+    """Validate tags and the remote CSeq space for an in-dialog request."""
+    key = _transaction_key(frame.headers)
+    if key is None or key[0] != dialog.call.call_id or key[2] != method:
+        return False
+    if (
+        _tag_from_header(_header(frame.headers, "From"))
+        != dialog.call.remote_tag
+        or _tag_from_header(_header(frame.headers, "To"))
+        != dialog.call.local_tag
+    ):
+        return False
+    if method == "ACK":
+        return key[1] == dialog.call.invite_cseq
+    return key[1] > dialog.call.invite_cseq
 
 
 def _granted_expires(frame: _SipFrame, requested: int) -> int:
@@ -550,7 +656,10 @@ class SipListener:
         self._open_invites: dict[str, _SipFrame] = {}
         self._accepted_dialogs: dict[str, _AcceptedDialog] = {}
         self._ended_dialog_reasons: dict[str, str] = {}
-        self._dialog_cseq = 1
+        self._pending_transactions: dict[
+            TransactionKey, asyncio.Future[_SipFrame]
+        ] = {}
+        self._write_lock = asyncio.Lock()
         self._dialog_lock = asyncio.Lock()
 
     # ----- Public lifecycle -----
@@ -639,7 +748,10 @@ class SipListener:
                 audio_local_port=audio_port,
                 video_local_port=video_port,
             )
-            dialog = _AcceptedDialog(call=accepted)
+            dialog = _AcceptedDialog(
+                call=accepted,
+                route_set=_record_route_set(frame.headers),
+            )
             self._ended_dialog_reasons.pop(call_id, None)
             self._accepted_dialogs[call_id] = dialog
             try:
@@ -710,6 +822,7 @@ class SipListener:
             )
             raise RuntimeError("incoming call ended before media setup")
         accepted.ack_received = dialog.ack_received
+        dialog.action_ready_event.set()
         return accepted
 
     async def wait_accepted_call_end(self, call_id: str) -> str:
@@ -720,27 +833,202 @@ class SipListener:
         await dialog.ended_event.wait()
         return dialog.end_reason or "ended"
 
+    async def unlock_accepted_call(
+        self,
+        station_id: str,
+        body: str = "1",
+        timeout: float = 3.0,
+    ) -> bool | None:
+        """Send one unlock MESSAGE on the matching confirmed incoming dialog.
+
+        ``None`` is reserved for a genuinely absent matching dialog. ``False``
+        means the dialog existed but the command was rejected, ambiguous, or
+        uncertain; callers must never follow that outcome with another command.
+        """
+        station_id = str(station_id or "").strip()
+        body = str(body)
+        if (
+            not _DIALOG_STATION_ID_RE.fullmatch(station_id)
+            or not body
+            or len(body) > 64
+            or "\r" in body
+            or "\n" in body
+        ):
+            return False
+        live_dialogs = [
+            dialog
+            for dialog in self._accepted_dialogs.values()
+            if not dialog.ended_event.is_set()
+        ]
+        if not live_dialogs:
+            return None
+        matches = [
+            dialog
+            for dialog in live_dialogs
+            if dialog.call.caller_user == station_id
+        ]
+        if len(live_dialogs) != 1 or len(matches) != 1:
+            _LOGGER.warning(
+                "[abb] refusing ambiguous accepted-dialog unlock station=%s "
+                "live_dialogs=%d matching_dialogs=%d",
+                station_id,
+                len(live_dialogs),
+                len(matches),
+            )
+            return False
+        dialog = matches[0]
+        if dialog.action_lock.locked():
+            return False
+
+        async with dialog.action_lock:
+            if not dialog.action_ready_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        dialog.action_ready_event.wait(),
+                        timeout=max(3.5, timeout),
+                    )
+                except asyncio.TimeoutError:
+                    return False
+            if (
+                self._accepted_dialogs.get(dialog.call.call_id) is not dialog
+                or dialog.ended_event.is_set()
+                or not dialog.ack_received
+                or not dialog.call.ack_received
+            ):
+                return False
+
+            reader = self._reader
+            writer = self._writer
+            if reader is None or writer is None or writer.is_closing():
+                return False
+            call = dialog.call
+            remote_target = call.remote_contact or call.caller_uri
+            request_uri, route_headers = _dialog_target_and_routes(
+                remote_target,
+                dialog.route_set,
+            )
+            authenticated_from = (
+                f"<sip:{self.username}@{self.domain}{self._transport_param()}>;"
+                f"tag={call.local_tag}"
+            )
+
+            def _headers(cseq: int, auth_header: str = "") -> list[str]:
+                branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
+                headers = [
+                    (
+                        f"Via: SIP/2.0/{self.transport.upper()} "
+                        f"{self._local_ip}:{self._local_port};"
+                        f"branch={branch};rport"
+                    ),
+                    "Max-Forwards: 70",
+                    *route_headers,
+                    f"From: {authenticated_from}",
+                    f"To: {call.from_header}",
+                    f"Call-ID: {call.call_id}",
+                    f"CSeq: {cseq} MESSAGE",
+                    f"Contact: {call.local_contact}",
+                    "Content-Type: text/plain",
+                    f"User-Agent: {USER_AGENT}",
+                ]
+                if auth_header:
+                    headers.append(auth_header)
+                return headers
+
+            try:
+                cseq = dialog.next_local_cseq
+                dialog.next_local_cseq += 1
+                response = await self._send_transaction(
+                    reader,
+                    writer,
+                    "MESSAGE",
+                    request_uri,
+                    _headers(cseq),
+                    body,
+                    timeout,
+                )
+                if response.status_code in (401, 407):
+                    if self._accepted_dialogs.get(call.call_id) is not dialog:
+                        return False
+                    if response.status_code == 407:
+                        challenge_name = "Proxy-Authenticate"
+                        auth_name = "Proxy-Authorization"
+                    else:
+                        challenge_name = "WWW-Authenticate"
+                        auth_name = "Authorization"
+                    challenge = _header(response.headers, challenge_name)
+                    if not challenge.lower().startswith("digest"):
+                        return False
+                    params = _parse_challenge(challenge[len("Digest"):].strip())
+                    if not params.get("realm") or not params.get("nonce"):
+                        return False
+                    auth = _digest_response(
+                        self.username,
+                        self.password,
+                        "MESSAGE",
+                        request_uri,
+                        params,
+                    )
+                    cseq = dialog.next_local_cseq
+                    dialog.next_local_cseq += 1
+                    response = await self._send_transaction(
+                        reader,
+                        writer,
+                        "MESSAGE",
+                        request_uri,
+                        _headers(cseq, f"{auth_name}: {auth}"),
+                        body,
+                        timeout,
+                    )
+                success = 200 <= (response.status_code or 0) < 300
+                _LOGGER.info(
+                    "[abb] accepted-dialog unlock station=%s call_id=%s "
+                    "response=%s",
+                    station_id,
+                    call.call_id,
+                    response.start_line,
+                )
+                return success
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "[abb] accepted-dialog unlock failed or timed out "
+                    "station=%s call_id=%s: %s",
+                    station_id,
+                    call.call_id,
+                    err,
+                )
+                return False
+
     async def hangup_accepted_call(self, call_id: str) -> None:
         """Send BYE for an incoming call previously accepted by this listener."""
-        async with self._dialog_lock:
-            dialog = self._accepted_dialogs.get(call_id)
-            if dialog is None:
+        dialog = self._accepted_dialogs.get(call_id)
+        if dialog is None:
+            return
+        async with dialog.action_lock:
+            if self._accepted_dialogs.get(call_id) is not dialog:
                 return
             writer = self._writer
+            reader = self._reader
             if writer is None or writer.is_closing():
                 self._finish_accepted_dialog(call_id, "local_cleanup")
                 return
             call = dialog.call
-            target = call.remote_contact or call.caller_uri
+            remote_target = call.remote_contact or call.caller_uri
+            target, route_headers = _dialog_target_and_routes(
+                remote_target,
+                dialog.route_set,
+            )
             branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
-            cseq = self._dialog_cseq
-            self._dialog_cseq += 1
+            cseq = dialog.next_local_cseq
+            dialog.next_local_cseq += 1
             headers = [
                 (
                     f"Via: SIP/2.0/{self.transport.upper()} "
                     f"{self._local_ip}:{self._local_port};branch={branch};rport"
                 ),
                 "Max-Forwards: 70",
+                *route_headers,
                 f"From: {call.to_header}",
                 f"To: {call.from_header}",
                 f"Call-ID: {call.call_id}",
@@ -749,11 +1037,29 @@ class SipListener:
                 f"User-Agent: {USER_AGENT}",
             ]
             try:
-                await self._send_request(writer, "BYE", target, headers, "")
-            except Exception:
-                self._finish_accepted_dialog(call_id, "local_bye_failed")
+                if reader is None:
+                    await self._send_request(writer, "BYE", target, headers, "")
+                else:
+                    await self._send_transaction(
+                        reader,
+                        writer,
+                        "BYE",
+                        target,
+                        headers,
+                        "",
+                        3.0,
+                    )
+            except asyncio.CancelledError:
                 raise
-            self._finish_accepted_dialog(call_id, "local_bye")
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "[abb] accepted-dialog BYE response was not confirmed "
+                    "call_id=%s: %s",
+                    call_id,
+                    err,
+                )
+            finally:
+                self._finish_accepted_dialog(call_id, "local_bye")
             _LOGGER.info("[abb] Sent BYE for accepted incoming call %s", call_id)
 
     def start(self, hass: "HomeAssistant" | None = None) -> None:
@@ -799,13 +1105,17 @@ class SipListener:
         if self._writer is not None:
             try:
                 self._writer.close()
-                await self._writer.wait_closed()
-            except (OSError, ssl.SSLError):
+                await asyncio.wait_for(
+                    self._writer.wait_closed(),
+                    timeout=SIP_CLOSE_TIMEOUT,
+                )
+            except (OSError, ssl.SSLError, asyncio.TimeoutError):
                 pass
             self._writer = None
         self._finish_open_invites("listener_stopped")
         for call_id in list(self._accepted_dialogs):
             self._finish_accepted_dialog(call_id, "listener_stopped")
+        self._fail_pending_transactions("listener stopped")
         self._set_state("stopped")
 
     # ----- Internal -----
@@ -845,9 +1155,17 @@ class SipListener:
 
     async def _connect_register_and_read(self) -> None:
         ssl_ctx = _build_ssl_context() if self.transport == "tls" else None
-        reader, writer = await asyncio.open_connection(
-            self.host, self.port, ssl=ssl_ctx
-        )
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    self.host,
+                    self.port,
+                    ssl=ssl_ctx,
+                ),
+                timeout=SIP_CONNECT_TIMEOUT,
+            )
+        except asyncio.TimeoutError as err:
+            raise ConnectionError("SIP listener connection timed out") from err
         self._reader = reader
         self._writer = writer
         try:
@@ -897,6 +1215,7 @@ class SipListener:
 
                 await self._dispatch(frame, writer, local_ip, local_port)
         finally:
+            self._fail_pending_transactions("listener disconnected")
             self._reader = None
             self._writer = None
             self._peer_host = ""
@@ -905,8 +1224,11 @@ class SipListener:
                 self._finish_accepted_dialog(call_id, "listener_disconnected")
             try:
                 writer.close()
-                await writer.wait_closed()
-            except (OSError, ssl.SSLError):
+                await asyncio.wait_for(
+                    writer.wait_closed(),
+                    timeout=SIP_CLOSE_TIMEOUT,
+                )
+            except (OSError, ssl.SSLError, asyncio.TimeoutError):
                 pass
 
     # ----- REGISTER -----
@@ -1059,6 +1381,14 @@ class SipListener:
         local_port: int,
     ) -> None:
         self._emit_frame("in", frame)
+        if frame.is_response:
+            if not self._resolve_transaction_response(frame):
+                _LOGGER.debug(
+                    "[abb] Stray response: %s (CSeq=%s)",
+                    frame.start_line,
+                    _header(frame.headers, "CSeq"),
+                )
+            return
         method = frame.method
         if method == "INVITE":
             await self._handle_invite(frame, writer, local_ip, local_port)
@@ -1088,21 +1418,40 @@ class SipListener:
                     _header(frame.headers, "Call-ID"),
                 )
         elif method == "BYE":
-            self._finish_accepted_dialog(_header(frame.headers, "Call-ID"), "remote_bye")
-            await self._respond(writer, frame, 200, "OK")
+            call_id = _header(frame.headers, "Call-ID")
+            dialog = self._accepted_dialogs.get(call_id)
+            if dialog is None or not _request_matches_dialog(
+                frame,
+                dialog,
+                method="BYE",
+            ):
+                await self._respond(
+                    writer,
+                    frame,
+                    481,
+                    "Call/Transaction Does Not Exist",
+                )
+            else:
+                self._finish_accepted_dialog(call_id, "remote_bye")
+                await self._respond(writer, frame, 200, "OK")
         elif method == "ACK":
             dialog = self._accepted_dialogs.get(_header(frame.headers, "Call-ID"))
-            if dialog is not None:
+            if dialog is not None and _request_matches_dialog(
+                frame,
+                dialog,
+                method="ACK",
+            ):
                 dialog.ack_received = True
                 dialog.call.ack_received = True
                 dialog.ack_event.set()
+                dialog.action_ready_event.set()
+            elif dialog is not None:
+                _LOGGER.warning(
+                    "[abb] ignoring ACK with mismatched dialog tags or CSeq "
+                    "call_id=%s",
+                    dialog.call.call_id,
+                )
             # ACKs are fire-and-forget.
-        elif frame.is_response:
-            # Stray response for a transaction we no longer track — ignore.
-            _LOGGER.debug(
-                "[abb] Stray response: %s (CSeq=%s)",
-                frame.start_line, _header(frame.headers, "CSeq"),
-            )
         else:
             _LOGGER.debug("[abb] Unhandled SIP method %s", method)
 
@@ -1151,6 +1500,23 @@ class SipListener:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.exception("[abb] on_ring callback raised: %s", err)
 
+    async def _write_wire(
+        self,
+        writer: asyncio.StreamWriter,
+        wire: bytes,
+    ) -> None:
+        """Write one SIP frame with a bounded TLS/TCP drain."""
+        try:
+            async with self._write_lock:
+                writer.write(wire)
+                async with async_timeout(SIP_WRITE_TIMEOUT):
+                    await writer.drain()
+        except TimeoutError as err:
+            close = getattr(writer, "close", None)
+            if callable(close):
+                close()
+            raise ConnectionError("SIP listener write timed out") from err
+
     async def _respond(
         self,
         writer: asyncio.StreamWriter,
@@ -1197,8 +1563,7 @@ class SipListener:
         lines.append("")
         lines.append(body)
         wire = "\r\n".join(lines).encode("utf-8")
-        writer.write(wire)
-        await writer.drain()
+        await self._write_wire(writer, wire)
         self._emit_frame(
             "out",
             _SipFrame(
@@ -1244,14 +1609,45 @@ class SipListener:
 
     def _finish_accepted_dialog(self, call_id: str, reason: str) -> None:
         dialog = self._accepted_dialogs.pop(call_id, None)
+        self._fail_pending_transactions(reason, call_id=call_id)
         self._ended_dialog_reasons[call_id] = reason
         while len(self._ended_dialog_reasons) > 20:
             self._ended_dialog_reasons.pop(next(iter(self._ended_dialog_reasons)))
         if dialog is None:
             return
         dialog.end_reason = reason
+        dialog.action_ready_event.set()
         dialog.ended_event.set()
         self._notify_call_ended(call_id, reason)
+
+    def _resolve_transaction_response(self, frame: _SipFrame) -> bool:
+        """Route one response to its exact Call-ID/CSeq/method waiter."""
+        key = _transaction_key(frame.headers)
+        if key is None:
+            return False
+        future = self._pending_transactions.get(key)
+        if future is None:
+            return False
+        status = frame.status_code or 0
+        if 100 <= status < 200:
+            return True
+        if not future.done():
+            future.set_result(frame)
+        return True
+
+    def _fail_pending_transactions(
+        self,
+        reason: str,
+        *,
+        call_id: str | None = None,
+    ) -> None:
+        """Fail transactions whose response can no longer arrive."""
+        for key, future in list(self._pending_transactions.items()):
+            if call_id is not None and key[0] != call_id:
+                continue
+            self._pending_transactions.pop(key, None)
+            if not future.done():
+                future.set_exception(ConnectionError(reason))
 
     def _finish_open_invites(self, reason: str) -> None:
         """Finish every unaccepted INVITE and notify its topology consumer."""
@@ -1284,8 +1680,7 @@ class SipListener:
             body,
         ]
         wire = "\r\n".join(lines).encode("utf-8")
-        writer.write(wire)
-        await writer.drain()
+        await self._write_wire(writer, wire)
         # Build a parsed view so on_frame sees a uniform structure.
         parsed_headers: list[tuple[str, str]] = []
         for line in headers:
@@ -1303,6 +1698,54 @@ class SipListener:
                 raw=wire,
             ),
         )
+
+    async def _send_transaction(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        method: str,
+        uri: str,
+        headers: list[str],
+        body: str,
+        timeout: float,
+    ) -> _SipFrame:
+        """Write once and await the exactly correlated final response."""
+        parsed_headers: list[tuple[str, str]] = []
+        for header in headers:
+            if ":" not in header:
+                continue
+            key, value = header.split(":", 1)
+            parsed_headers.append((key.strip(), value.strip()))
+        key = _transaction_key(parsed_headers)
+        if key is None or key[2] != method.upper():
+            raise ValueError(
+                f"{method} transaction lacks exact Call-ID/CSeq headers"
+            )
+        if self._reader is not reader or self._writer is not writer:
+            raise ConnectionError("SIP transaction connection is unavailable")
+        if key in self._pending_transactions:
+            raise RuntimeError(f"duplicate pending SIP transaction {key!r}")
+
+        future: asyncio.Future[_SipFrame] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._pending_transactions[key] = future
+        try:
+            # Register before the write: a fast response cannot outrun the
+            # multiplexer even on the local TLS socket.
+            await self._send_request(writer, method, uri, headers, body)
+            try:
+                return await asyncio.wait_for(future, timeout=max(0.01, timeout))
+            except asyncio.TimeoutError as err:
+                raise TimeoutError(
+                    f"{method} transaction timed out "
+                    f"call_id={key[0]} cseq={key[1]}"
+                ) from err
+        finally:
+            if self._pending_transactions.get(key) is future:
+                self._pending_transactions.pop(key, None)
+            if not future.done():
+                future.cancel()
 
     # ----- Frame reader -----
 
@@ -1371,6 +1814,8 @@ class SipListener:
                 or _header(frame.headers, "CSeq").upper()
                 != expected_cseq.upper()
             ):
+                if self._resolve_transaction_response(frame):
+                    continue
                 _LOGGER.debug(
                     "[abb] Ignoring unrelated SIP response while waiting for "
                     "%s (Call-ID=%s CSeq=%s)",

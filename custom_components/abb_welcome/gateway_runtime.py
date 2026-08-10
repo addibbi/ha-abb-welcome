@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .gateway_profile import GatewayProfile, UnlockAdapterType
+from .intercom_dialer import Door
 
 _LEGACY_TALKBACK_OWNER = "__legacy_service_owner__"
+_LOGGER = logging.getLogger(__name__)
+_STATION_ID_RE = re.compile(r"^[A-Za-z0-9_.+\-]{1,64}$")
+_SIP_ADDRESS_RE = re.compile(
+    r"^sip:([A-Za-z0-9_.+\-]{1,64})@([^\s;>]+)(?:;[^\r\n]*)?$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -114,9 +124,112 @@ class UnavailableUnlockAdapter:
         return False
 
 
+@dataclass(slots=True)
+class M22401UnlockAdapter:
+    """Prefer a confirmed incoming dialog, then use one outbound dialog."""
+
+    _inflight: bool = False
+
+    @staticmethod
+    def _validated_door(raw: dict[str, Any]) -> Door | None:
+        station_id = str(raw.get("station_id") or "").strip()
+        address = str(raw.get("address") or "").strip()
+        name = str(raw.get("name") or station_id).strip()
+        if (
+            not _STATION_ID_RE.fullmatch(station_id)
+            or any(char.isspace() for char in address)
+            or "\r" in name
+            or "\n" in name
+        ):
+            return None
+        match = _SIP_ADDRESS_RE.fullmatch(address)
+        if match is None or match.group(1) != station_id:
+            return None
+        return Door(name=name or station_id, address=address, station_id=station_id)
+
+    async def async_unlock(
+        self,
+        hass: Any,
+        runtime: GatewayRuntime,
+        door: dict[str, Any],
+    ) -> bool:
+        """Send at most one unlock command for one button invocation."""
+        del hass
+        if self._inflight:
+            _LOGGER.warning("[abb] refusing concurrent M22401 unlock command")
+            return False
+        self._inflight = True
+        try:
+            target = self._validated_door(door)
+            listener = runtime.sip_listener
+            dialer = runtime.intercom_dialer
+            if target is None or listener is None:
+                return False
+
+            async def _operate() -> bool:
+                # Only ``None`` means that no accepted dialog exists and permits
+                # an outbound fallback. False includes every rejected or uncertain
+                # result, where a second command could operate the lock twice.
+                try:
+                    incoming = await listener.unlock_accepted_call(
+                        target.station_id,
+                        "1",
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "[abb] accepted-dialog unlock failed closed for "
+                        "station=%s: %s",
+                        target.station_id,
+                        err,
+                    )
+                    return False
+                if incoming is not None:
+                    return incoming is True
+
+                if dialer is None:
+                    return False
+
+                try:
+                    return bool(await dialer.unlock_door(target, "1"))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "[abb] outbound unlock failed closed for station=%s: %s",
+                        target.station_id,
+                        err,
+                    )
+                    return False
+
+            operation = asyncio.create_task(
+                _operate(),
+                name="abb_m22401_unlock_operation",
+            )
+            try:
+                return await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                # The SIP write may already have reached the panel. Keep the
+                # global non-queue guard until the one bounded operation reaches
+                # a terminal result, even if the service caller disconnects or
+                # is cancelled repeatedly.
+                while not operation.done():
+                    try:
+                        await asyncio.shield(operation)
+                    except asyncio.CancelledError:
+                        continue
+                if not operation.cancelled():
+                    operation.exception()
+                raise
+        finally:
+            self._inflight = False
+
+
 _UNLOCK_ADAPTER_FACTORIES = {
     UnlockAdapterType.UNAVAILABLE: UnavailableUnlockAdapter,
     UnlockAdapterType.MRANGE_SIP: MRangeUnlockAdapter,
+    UnlockAdapterType.M22401_DIALOG: M22401UnlockAdapter,
 }
 
 

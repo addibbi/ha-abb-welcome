@@ -24,8 +24,10 @@ against the gateway on your local network.
   Feature rollout on this hardware is staged and each capability is enabled
   only after verification: cloud event history and doorbell screenshots
   (30-second cloud polling), realtime SIP ring detection, live H.264/PCMA media
-  and explicit push-to-talk are supported. Door unlock remains disabled pending
-  its independent safety stage.
+  and explicit push-to-talk are supported. Door unlock uses a dedicated,
+  fail-closed adapter: it prefers the matching accepted incoming call and,
+  when no such dialog exists, uses a short `INVITE` -> `MESSAGE` -> `BYE`
+  exchange. An uncertain result is never retried automatically.
   Notes users must know: starting a new enrollment registers one MyBuildings
   client — an abandoned setup leaves a client that can only be removed from the
   ABB Welcome app; the station exposes no admin CGI, so the door list comes from
@@ -35,11 +37,13 @@ against the gateway on your local network.
   because the SIP Contact header advertises the container address otherwise.
 
 The M22401 pairing, missing-door discovery, negotiated-payload filtering, SPS
-gate, PLI/FIR keyframe requests and `panel_audio` diagnostic option build on
-protocol observations from [asiersan's fork][asiersan-fork] and the discussion
-in [upstream issue #18][issue-18]. The implementation here keeps model behavior
-behind gateway profiles, validates crypto and learned stations fail-closed, and
-persists topology after the dialog without a forced reload.
+gate, PLI/FIR keyframe requests, `panel_audio` diagnostic option and
+accepted-dialog unlock path build on protocol observations from
+[asiersan's fork][asiersan-fork] and the discussion in
+[upstream issue #18][issue-18]. The implementation here keeps model behavior
+behind gateway profiles, validates crypto, learned stations and unlock
+responses fail-closed, and persists topology after the dialog without a forced
+reload.
 
 For Apple Home / HomeKit, use the companion
 [ABB HA Doorbell Scrypted plugin][scrypted-bridge]. The Scrypted plugin imports
@@ -75,7 +79,8 @@ doorbell notifications, and two-way audio.
 - **Event entity** and **last-event sensor** for ring / call / door-open history.
 - **Refresh Events** button for a manual portal event poll.
 - **Refresh outdoor stations** service for re-reading the gateway door list.
-- Switchable unlock strategy for gateways that need a different SIP unlock path.
+- Switchable unlock strategy for 83341/83342 gateways that need a different SIP
+  unlock path; M22401-W uses its profile-specific dialog adapter.
 - LAN RTSP proxy for Scrypted/HomeKit, with automatic free-port selection and
   discovery refresh events.
 
@@ -407,7 +412,7 @@ Open the integration's **Configure** menu to change behavior after setup.
 
 Options:
 
-- **Unlock strategy**
+- **Unlock strategy (83341/83342 only)**
 - **Advertised Home Assistant LAN host**: blank means auto-detect.
 - **Preferred LAN RTSP proxy port**: tried first; HA falls back to another free
   port if it is occupied.
@@ -418,6 +423,10 @@ Options:
 
 ### Unlock Strategy
 
+These strategies apply to 83341/83342-compatible `mrange` gateways. The
+M22401-W does not use this option; its gateway profile selects the dialog flow
+described below.
+
 | Strategy | What it does | When to use |
 |---|---|---|
 | **Hybrid** *(default)* | Plain SIP `MESSAGE` for the first outdoor station, `INVITE`-then-`MESSAGE` for the rest. | Best of both worlds on most setups. |
@@ -426,6 +435,25 @@ Options:
 
 If a door does not open with Hybrid, switch to **Standard** first. If every door
 works with **Fast**, you can leave it there for the lowest-latency setup.
+
+### M22401-W Unlock
+
+The M22401-W unlock button uses the common gateway runtime and follows one
+profile-specific flow:
+
+- When the selected outdoor station has a matching accepted incoming call, the
+  integration sends the authenticated unlock `MESSAGE` inside that dialog.
+- A matching outbound camera dialog may be reused without interrupting its
+  stream; a dialog for another station is refused.
+- When no matching dialog exists, the integration starts a short outbound
+  `INVITE`, sends the unlock `MESSAGE` after the call is established, and
+  always attempts to finish with `BYE`.
+
+Responses are correlated with the dialog's Call-ID, CSeq and method. A timeout,
+disconnect or other uncertain result is reported as a failure and is never
+followed by another unlock attempt, because the first command may already have
+operated the lock. Dialog and transport cleanup is performed on every exit
+path.
 
 ## Troubleshooting
 
@@ -439,7 +467,11 @@ works with **Fast**, you can leave it there for the lowest-latency setup.
   manually and retry.
 - **The gateway did not see our pairing request**: retry pairing; the
   portal-to-gateway link may have been briefly delayed.
-- **A door does not open**: try **Standard** unlock strategy.
+- **A door does not open on an 83341/83342 gateway**: try **Standard** unlock
+  strategy.
+- **An M22401-W door does not open**: retry only after independently confirming
+  that the first command did not operate the lock. The 83341/83342 unlock
+  strategy option does not change the M22401-W dialog flow.
 - **WebRTC says `wrong response on DESCRIBE`**: turn on `Streaming enabled` and
   open the camera within the armed window.
 - **Camera has video but no audio**: confirm you are on a current version and
@@ -460,9 +492,9 @@ works with **Fast**, you can leave it there for the lowest-latency setup.
 - **ABB M22401-W Wi-Fi Indoor Station**, system type
   `m22401_wifi_station`, one outdoor station: UI pairing, implicit ACL grant,
   persistent SIP registration and realtime ring were verified on hardware.
-  Media and talkback are covered by the offline protocol and regression suite;
-  this refactoring performed no new stream or microphone action on the panel.
-  Unlock remains disabled until its independent safety stage.
+  Media, talkback and the fail-closed unlock adapter are covered by the offline
+  protocol and regression suite. This refactoring performed no new stream,
+  microphone or unlock action on the panel or physical lock.
 
 Reports for other models and firmware versions are welcome.
 

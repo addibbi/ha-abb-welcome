@@ -22,13 +22,16 @@ import ssl
 import time
 import uuid
 import warnings
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 _LOGGER = logging.getLogger(__name__)
 
 USER_AGENT = "LinphoneAndroid/3.10.9"
 DEFAULT_REGISTER_EXPIRES = 600
+SIP_CONNECT_TIMEOUT = 10.0
+SIP_WRITE_TIMEOUT = 5.0
+SIP_CLOSE_TIMEOUT = 2.0
 _CAMERA_COUNT_RE = re.compile(r"(?:^|[\s;,])c:(\d+)(?:$|[\s;,])")
 
 
@@ -92,6 +95,97 @@ def _header_from_lines(headers: list[str], name: str) -> str:
         if key.strip().lower() == wanted:
             return value.strip()
     return ""
+
+
+def _response_matches(
+    frame: SipFrame,
+    *,
+    call_id: str,
+    cseq: int,
+    method: str,
+) -> bool:
+    """Match one final/provisional response to an exact SIP transaction."""
+    if not frame.is_response or frame.header("Call-ID") != call_id:
+        return False
+    parts = frame.header("CSeq").split()
+    return (
+        len(parts) == 2
+        and parts[0] == str(cseq)
+        and parts[1].upper() == method.upper()
+    )
+
+
+def _split_route_values(value: str) -> list[str]:
+    """Split SIP route values without splitting commas inside name-addrs."""
+    values: list[str] = []
+    start = 0
+    angle_depth = 0
+    quoted = False
+    escaped = False
+    for pos, char in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quoted:
+            escaped = True
+            continue
+        if char == '"':
+            quoted = not quoted
+            continue
+        if quoted:
+            continue
+        if char == "<":
+            angle_depth += 1
+        elif char == ">" and angle_depth:
+            angle_depth -= 1
+        elif char == "," and angle_depth == 0:
+            item = value[start:pos].strip()
+            if item:
+                values.append(item)
+            start = pos + 1
+    item = value[start:].strip()
+    if item:
+        values.append(item)
+    return values
+
+
+def _name_addr_uri(value: str) -> str:
+    """Extract one URI from a SIP name-addr or return the stripped value."""
+    match = re.search(r"<([^>]+)>", value)
+    return (match.group(1) if match else value).strip()
+
+
+def _uac_route_set(frame: SipFrame) -> tuple[str, ...]:
+    """Build the UAC dialog route set from a successful INVITE response."""
+    routes: list[str] = []
+    for value in frame.all_headers("Record-Route"):
+        routes.extend(_split_route_values(value))
+    routes.reverse()
+    return tuple(routes)
+
+
+def _dialog_target_and_routes(
+    remote_target: str,
+    route_set: tuple[str, ...],
+) -> tuple[str, list[str]]:
+    """Build loose- or strict-routed in-dialog request headers."""
+    if not route_set:
+        return remote_target, []
+    first_uri = _name_addr_uri(route_set[0])
+    if re.search(r"(?:^|;)lr(?:[;?>]|$)", first_uri, re.IGNORECASE):
+        return remote_target, [f"Route: {route}" for route in route_set]
+    return first_uri, [
+        *(f"Route: {route}" for route in route_set[1:]),
+        f"Route: <{remote_target}>",
+    ]
+
+
+def _valid_dialog_contact(value: str) -> bool:
+    """Return whether a remote Contact is safe and usable as a SIP target."""
+    return bool(
+        value
+        and re.fullmatch(r"sips?:[^\s<>\r\n]+", value, re.IGNORECASE)
+    )
 
 
 async def _read_frame(reader: asyncio.StreamReader) -> SipFrame:
@@ -243,6 +337,7 @@ class CallState:
     audio_local_port: int
     video_local_port: int
     answer: ParsedSdp
+    route_set: tuple[str, ...] = ()
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -335,6 +430,14 @@ class IntercomDialer:
         self._call_end_waiters: dict[str, list[asyncio.Future[str]]] = {}
         self._ended_call_reasons: dict[str, str] = {}
         self._lock = asyncio.Lock()
+        self._dialog_action_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+
+    def set_camera_count_callback(
+        self, callback: Callable[[Door, int, str], None] | None
+    ) -> None:
+        """Attach camera discovery after the camera platform is ready."""
+        self._on_camera_count = callback
 
     @property
     def media_ip(self) -> str:
@@ -398,7 +501,10 @@ class IntercomDialer:
         if writer is not None:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(
+                    writer.wait_closed(),
+                    timeout=SIP_CLOSE_TIMEOUT,
+                )
             except Exception:  # noqa: BLE001
                 pass
         if reader_task is not None:
@@ -415,9 +521,17 @@ class IntercomDialer:
             await self._connect_locked()
 
     async def _connect_locked(self) -> None:
-        reader, writer = await asyncio.open_connection(
-            self.host, self.port, ssl=_ssl_context()
-        )
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    self.host,
+                    self.port,
+                    ssl=_ssl_context(),
+                ),
+                timeout=SIP_CONNECT_TIMEOUT,
+            )
+        except asyncio.TimeoutError as err:
+            raise ConnectionError("SIP TLS connection timed out") from err
         self._reader = reader
         self._writer = writer
         sock = writer.get_extra_info("socket")
@@ -454,6 +568,14 @@ class IntercomDialer:
             raise
 
     async def close(self) -> None:
+        async with self._dialog_action_lock:
+            await self._shield_cleanup(
+                self._close_serialized(),
+                name="abb_dialer_close_cleanup",
+            )
+
+    async def _close_serialized(self) -> None:
+        """Close while the caller owns ``_dialog_action_lock``."""
         async with self._lock:
             if self._call is not None:
                 try:
@@ -603,6 +725,21 @@ class IntercomDialer:
             if predicate(frame):
                 return frame
 
+    async def _await_final_response(
+        self,
+        predicate: Callable[[SipFrame], bool],
+        timeout: float,
+    ) -> SipFrame:
+        """Await a final response without letting 1xx frames extend timeout."""
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("dialer SIP final response timeout")
+            frame = await self._await_response(predicate, remaining)
+            if not 100 <= (frame.status_code or 0) < 200:
+                return frame
+
     async def _send_request(
         self, method: str, uri: str, headers: list[str], body: str = ""
     ) -> None:
@@ -637,10 +774,16 @@ class IntercomDialer:
             body,
         ]
         try:
-            writer.write("\r\n".join(lines).encode("utf-8"))
-            await writer.drain()
-        except ConnectionError:
+            async with self._write_lock:
+                writer.write("\r\n".join(lines).encode("utf-8"))
+                await asyncio.wait_for(
+                    writer.drain(),
+                    timeout=SIP_WRITE_TIMEOUT,
+                )
+        except (ConnectionError, asyncio.TimeoutError) as err:
             await self._reset_connection_locked()
+            if isinstance(err, asyncio.TimeoutError):
+                raise ConnectionError("SIP request write timed out") from err
             raise
 
     async def _send_response(self, frame: SipFrame, code: int, reason: str) -> None:
@@ -655,8 +798,12 @@ class IntercomDialer:
         lines.append("Content-Length: 0")
         lines.append("")
         lines.append("")
-        self._writer.write("\r\n".join(lines).encode("utf-8"))
-        await self._writer.drain()
+        async with self._write_lock:
+            self._writer.write("\r\n".join(lines).encode("utf-8"))
+            await asyncio.wait_for(
+                self._writer.drain(),
+                timeout=SIP_WRITE_TIMEOUT,
+            )
 
     async def _register(self, expires: int) -> None:
         tparam = ";transport=tls"
@@ -681,8 +828,13 @@ class IntercomDialer:
             f"User-Agent: {USER_AGENT}",
         ]
         await self._send_request("REGISTER", reg_uri, headers)
-        frame = await self._await_response(
-            lambda f: f.is_response and f.header("CSeq").endswith("REGISTER"),
+        frame = await self._await_final_response(
+            lambda f: _response_matches(
+                f,
+                call_id=call_id,
+                cseq=cseq,
+                method="REGISTER",
+            ),
             timeout=10.0,
         )
         if frame.status_code in (401, 407):
@@ -704,8 +856,13 @@ class IntercomDialer:
             headers[5] = f"CSeq: {cseq} REGISTER"
             headers.append(f"{auth_hdr}: {auth}")
             await self._send_request("REGISTER", reg_uri, headers)
-            frame = await self._await_response(
-                lambda f: f.is_response and f.header("CSeq").endswith("REGISTER"),
+            frame = await self._await_final_response(
+                lambda f: _response_matches(
+                    f,
+                    call_id=call_id,
+                    cseq=cseq,
+                    method="REGISTER",
+                ),
                 timeout=10.0,
             )
         if frame.status_code != 200:
@@ -713,7 +870,25 @@ class IntercomDialer:
         self._cseq += 1
 
     async def dial(self, door: Door, *, audio_port: int, video_port: int) -> CallState:
-        for attempt in range(2):
+        async with self._dialog_action_lock:
+            return await self._dial_serialized(
+                door,
+                audio_port=audio_port,
+                video_port=video_port,
+                retry_on_connection_loss=True,
+            )
+
+    async def _dial_serialized(
+        self,
+        door: Door,
+        *,
+        audio_port: int,
+        video_port: int,
+        retry_on_connection_loss: bool = True,
+    ) -> CallState:
+        """Dial while the caller owns ``_dialog_action_lock``."""
+        attempts = 2 if retry_on_connection_loss else 1
+        for attempt in range(attempts):
             call_operation_started = False
             try:
                 await self.ensure_connected()
@@ -755,7 +930,7 @@ class IntercomDialer:
             except ConnectionError as err:
                 async with self._lock:
                     await self._reset_connection_locked()
-                if attempt == 0:
+                if retry_on_connection_loss and attempt == 0:
                     _LOGGER.info(
                         "[abb] dialer: SIP connection lost while dialing %s; reconnecting once (%s)",
                         door.name, err,
@@ -763,6 +938,36 @@ class IntercomDialer:
                     continue
                 raise
         raise RuntimeError("unreachable dial retry state")
+
+    async def _send_non_2xx_invite_ack(
+        self,
+        frame: SipFrame,
+        *,
+        request_uri: str,
+        branch: str,
+        call_id: str,
+        cseq: int,
+        from_header: str,
+        local_tag: str,
+        fallback_to_header: str,
+        local_contact: str,
+    ) -> None:
+        """Complete a failed INVITE transaction before retrying or returning."""
+        to_header = frame.header("To") or fallback_to_header
+        headers = [
+            (
+                f"Via: SIP/2.0/TLS {self._local_ip}:{self._local_port};"
+                f"branch={branch};rport"
+            ),
+            "Max-Forwards: 70",
+            f"From: {from_header};tag={local_tag}",
+            f"To: {to_header}",
+            f"Call-ID: {call_id}",
+            f"CSeq: {cseq} ACK",
+            f"Contact: {local_contact}",
+            f"User-Agent: {USER_AGENT}",
+        ]
+        await self._send_request("ACK", request_uri, headers)
 
     async def _dial_locked(
         self, door: Door, audio_port: int, video_port: int
@@ -798,17 +1003,38 @@ class IntercomDialer:
         ]
         await self._send_request("INVITE", request_uri, headers, sdp)
 
-        frame = await self._await_response(
-            lambda f: f.is_response and f.header("CSeq").endswith("INVITE") and f.header("Call-ID") == call_id,
+        frame = await self._await_final_response(
+            lambda f: _response_matches(
+                f,
+                call_id=call_id,
+                cseq=invite_cseq,
+                method="INVITE",
+            ),
             timeout=15.0,
         )
 
         if frame.status_code in (401, 407):
+            await self._send_non_2xx_invite_ack(
+                frame,
+                request_uri=request_uri,
+                branch=invite_branch,
+                call_id=call_id,
+                cseq=invite_cseq,
+                from_header=from_header,
+                local_tag=local_tag,
+                fallback_to_header=to_header,
+                local_contact=local_contact,
+            )
             self._cseq += 1
             invite_cseq = self._cseq
             challenge_hdr = "Proxy-Authenticate" if frame.status_code == 407 else "WWW-Authenticate"
             auth_hdr = "Proxy-Authorization" if frame.status_code == 407 else "Authorization"
             challenge = _parse_challenge(frame.header(challenge_hdr))
+            if not challenge.get("realm") or not challenge.get("nonce"):
+                self._pending_camera_count_target = None
+                raise RuntimeError(
+                    f"INVITE auth challenge missing: {frame.start_line}"
+                )
             auth = _digest(self.username, self.password, "INVITE", request_uri, challenge)
             new_branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
             headers = [h for h in headers if not h.startswith("Authorization:") and not h.startswith("Proxy-Authorization:")]
@@ -817,18 +1043,28 @@ class IntercomDialer:
             headers.append(f"{auth_hdr}: {auth}")
             invite_branch = new_branch
             await self._send_request("INVITE", request_uri, headers, sdp)
-            frame = await self._await_response(
-                lambda f: f.is_response and f.header("CSeq").endswith("INVITE") and f.header("Call-ID") == call_id,
-                timeout=15.0,
-            )
-
-        while frame.is_response and 100 <= (frame.status_code or 0) < 200:
-            frame = await self._await_response(
-                lambda f: f.is_response and f.header("CSeq").endswith("INVITE") and f.header("Call-ID") == call_id,
+            frame = await self._await_final_response(
+                lambda f: _response_matches(
+                    f,
+                    call_id=call_id,
+                    cseq=invite_cseq,
+                    method="INVITE",
+                ),
                 timeout=15.0,
             )
 
         if frame.status_code != 200:
+            await self._send_non_2xx_invite_ack(
+                frame,
+                request_uri=request_uri,
+                branch=invite_branch,
+                call_id=call_id,
+                cseq=invite_cseq,
+                from_header=from_header,
+                local_tag=local_tag,
+                fallback_to_header=to_header,
+                local_contact=local_contact,
+            )
             self._pending_camera_count_target = None
             raise RuntimeError(f"INVITE rejected: {frame.start_line}")
 
@@ -836,27 +1072,39 @@ class IntercomDialer:
         m = re.search(r"tag=([^;>]+)", remote_to)
         remote_tag = m.group(1) if m else ""
         remote_contact_raw = frame.header("Contact")
-        cm = re.search(r"<([^>]+)>", remote_contact_raw)
-        remote_contact = cm.group(1) if cm else remote_contact_raw
+        remote_contact = _name_addr_uri(remote_contact_raw)
+        route_set = _uac_route_set(frame)
+        ack_target, ack_route_headers = _dialog_target_and_routes(
+            remote_contact or request_uri,
+            route_set,
+        )
 
         ack_branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
         ack_headers = [
             f"Via: SIP/2.0/TLS {self._local_ip}:{self._local_port};branch={ack_branch};rport",
             "Max-Forwards: 70",
+            *ack_route_headers,
             f"From: {from_header};tag={local_tag}",
-            f"To: {remote_to}",
+            f"To: {remote_to or to_header}",
             f"Call-ID: {call_id}",
             f"CSeq: {invite_cseq} ACK",
             f"Contact: {local_contact}",
             f"User-Agent: {USER_AGENT}",
         ]
-        # ACK for a 2xx INVITE response is a separate in-dialog request
-        # and must be sent to the remote Contact. The gateway starts video
-        # even when ACK is routed via the original URI, but it only opens
-        # the audio leg after the Contact-targeted ACK.
-        await self._send_request("ACK", remote_contact or request_uri, ack_headers)
-
         try:
+            # ACK for a 2xx INVITE response is a separate in-dialog request
+            # and must be sent to the remote Contact. The gateway starts video
+            # even when ACK is routed via the original URI, but it only opens
+            # the audio leg after the Contact-targeted ACK.
+            await self._send_request(
+                "ACK",
+                ack_target,
+                ack_headers,
+            )
+            if not remote_tag or not _valid_dialog_contact(remote_contact):
+                raise RuntimeError(
+                    "INVITE 200 response lacks a valid dialog tag or Contact"
+                )
             answer = parse_sdp(frame.body)
             self._call = CallState(
                 door=door,
@@ -869,37 +1117,72 @@ class IntercomDialer:
                 audio_local_port=audio_port,
                 video_local_port=video_port,
                 answer=answer,
+                route_set=route_set,
             )
             self._pending_camera_count_target = None
-            self._cseq += 1
+            self._cseq = max(self._cseq, invite_cseq) + 1
             return self._call
+        except asyncio.CancelledError:
+            self._pending_camera_count_target = None
+            self._cseq = max(self._cseq, invite_cseq) + 1
+            await self._shield_cleanup(
+                self._best_effort_bye(
+                    request_uri,
+                    remote_contact,
+                    call_id,
+                    local_tag,
+                    remote_tag,
+                    from_header,
+                    local_contact,
+                    route_set,
+                ),
+                name="abb_cancelled_post_invite_cleanup",
+            )
+            raise
         except Exception as err:
             self._pending_camera_count_target = None
             _LOGGER.error("post-2xx setup failed (%s); sending best-effort BYE", err)
-            await self._best_effort_bye(
-                request_uri, remote_contact, call_id, local_tag,
-                remote_tag, from_header, local_contact,
+            self._cseq = max(self._cseq, invite_cseq) + 1
+            await self._shield_cleanup(
+                self._best_effort_bye(
+                    request_uri,
+                    remote_contact,
+                    call_id,
+                    local_tag,
+                    remote_tag,
+                    from_header,
+                    local_contact,
+                    route_set,
+                ),
+                name="abb_failed_post_invite_cleanup",
             )
+            await self._reset_connection_locked()
             raise
 
     async def _best_effort_bye(
         self, request_uri: str, remote_contact: str, call_id: str,
         local_tag: str, remote_tag: str, from_header: str, local_contact: str,
+        route_set: tuple[str, ...],
     ) -> None:
         if self._writer is None:
             return
         bye_branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
-        target = remote_contact or request_uri
+        target, route_headers = _dialog_target_and_routes(
+            remote_contact or request_uri,
+            route_set,
+        )
         to_value = (
             f"<{request_uri}>;tag={remote_tag}" if remote_tag else f"<{request_uri}>"
         )
+        bye_cseq = self._cseq
         headers = [
             f"Via: SIP/2.0/TLS {self._local_ip}:{self._local_port};branch={bye_branch};rport",
             "Max-Forwards: 70",
+            *route_headers,
             f"From: {from_header};tag={local_tag}",
             f"To: {to_value}",
             f"Call-ID: {call_id}",
-            f"CSeq: {self._cseq} BYE",
+            f"CSeq: {bye_cseq} BYE",
             f"Contact: {local_contact}",
             f"User-Agent: {USER_AGENT}",
         ]
@@ -907,8 +1190,13 @@ class IntercomDialer:
         try:
             await self._send_request("BYE", target, headers)
             await asyncio.wait_for(
-                self._await_response(
-                    lambda f: f.is_response and f.header("CSeq").endswith("BYE") and f.header("Call-ID") == call_id,
+                self._await_final_response(
+                    lambda f: _response_matches(
+                        f,
+                        call_id=call_id,
+                        cseq=bye_cseq,
+                        method="BYE",
+                    ),
                     timeout=3.0,
                 ),
                 timeout=3.0,
@@ -924,6 +1212,11 @@ class IntercomDialer:
         the previous session can pass its known call_id, and we'll
         skip the BYE if the active call is somebody else's.
         """
+        async with self._dialog_action_lock:
+            await self._hangup_serialized(call_id=call_id)
+
+    async def _hangup_serialized(self, *, call_id: str | None = None) -> None:
+        """Hang up while the caller owns ``_dialog_action_lock``."""
         async with self._lock:
             if (
                 call_id is not None
@@ -942,27 +1235,37 @@ class IntercomDialer:
             return
         call = self._call
         bye_branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
-        target = call.remote_contact or call.request_uri
+        target, route_headers = _dialog_target_and_routes(
+            call.remote_contact or call.request_uri,
+            call.route_set,
+        )
         to_value = (
             f"<{call.request_uri}>;tag={call.remote_tag}"
             if call.remote_tag
             else f"<{call.request_uri}>"
         )
+        bye_cseq = self._cseq
         headers = [
             f"Via: SIP/2.0/TLS {self._local_ip}:{self._local_port};branch={bye_branch};rport",
             "Max-Forwards: 70",
             f"From: <sip:{self.username}@{self.domain};transport=tls>;tag={call.local_tag}",
             f"To: {to_value}",
             f"Call-ID: {call.call_id}",
-            f"CSeq: {self._cseq} BYE",
+            f"CSeq: {bye_cseq} BYE",
             f"Contact: <sip:{self.username}@{self._local_ip}:{self._local_port};transport=tls>",
+            *route_headers,
             f"User-Agent: {USER_AGENT}",
         ]
         await self._send_request("BYE", target, headers)
         self._cseq += 1
         try:
-            await self._await_response(
-                lambda f: f.is_response and f.header("CSeq").endswith("BYE") and f.header("Call-ID") == call.call_id,
+            await self._await_final_response(
+                lambda f: _response_matches(
+                    f,
+                    call_id=call.call_id,
+                    cseq=bye_cseq,
+                    method="BYE",
+                ),
                 timeout=5.0,
             )
         except asyncio.TimeoutError:
@@ -970,9 +1273,28 @@ class IntercomDialer:
         self._finish_call(call.call_id, "local_bye")
 
     async def send_active_message(
-        self, body: str, *, timeout: float = 5.0
+        self,
+        body: str,
+        *,
+        timeout: float = 5.0,
+        call_id: str | None = None,
     ) -> SipFrame | None:
         """Send a SIP MESSAGE inside the active surveillance dialog."""
+        async with self._dialog_action_lock:
+            return await self._send_active_message_serialized(
+                body,
+                timeout=timeout,
+                call_id=call_id,
+            )
+
+    async def _send_active_message_serialized(
+        self,
+        body: str,
+        *,
+        timeout: float,
+        call_id: str | None,
+    ) -> SipFrame | None:
+        """Send MESSAGE while the caller owns ``_dialog_action_lock``."""
         async with self._lock:
             if self._call is None:
                 _LOGGER.warning(
@@ -980,6 +1302,10 @@ class IntercomDialer:
                     body,
                 )
                 raise RuntimeError("cannot send SIP MESSAGE without active call")
+            if call_id is not None and self._call.call_id != call_id:
+                raise RuntimeError(
+                    "active SIP call changed before MESSAGE could be sent"
+                )
             if self._writer is None or self._writer.is_closing():
                 _LOGGER.warning(
                     "[abb] dialer: cannot send SIP MESSAGE body=%r, SIP writer closed",
@@ -988,7 +1314,10 @@ class IntercomDialer:
                 raise ConnectionError("SIP connection is closed")
 
             call = self._call
-            target = call.remote_contact or call.request_uri
+            target, route_headers = _dialog_target_and_routes(
+                call.remote_contact or call.request_uri,
+                call.route_set,
+            )
             branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
             cseq = self._cseq
             to_value = (
@@ -1004,26 +1333,25 @@ class IntercomDialer:
                 f"Call-ID: {call.call_id}",
                 f"CSeq: {cseq} MESSAGE",
                 f"Contact: <sip:{self.username}@{self._local_ip}:{self._local_port};transport=tls>",
+                *route_headers,
                 f"User-Agent: {USER_AGENT}",
                 "Content-Type: text/plain",
             ]
 
             def _matches_message_response(expected_cseq: int):
                 def _predicate(frame: SipFrame) -> bool:
-                    cseq_header = frame.header("CSeq")
-                    cseq_number = cseq_header.split(" ", 1)[0]
-                    return (
-                        frame.is_response
-                        and cseq_header.upper().endswith(" MESSAGE")
-                        and cseq_number == str(expected_cseq)
-                        and frame.header("Call-ID") == call.call_id
+                    return _response_matches(
+                        frame,
+                        call_id=call.call_id,
+                        cseq=expected_cseq,
+                        method="MESSAGE",
                     )
 
                 return _predicate
 
             async def _wait_message_response(expected_cseq: int) -> SipFrame | None:
                 try:
-                    response = await self._await_response(
+                    return await self._await_final_response(
                         _matches_message_response(expected_cseq), timeout=timeout
                     )
                 except asyncio.TimeoutError:
@@ -1033,12 +1361,6 @@ class IntercomDialer:
                         timeout, call.call_id, expected_cseq, body,
                     )
                     return None
-
-                while response.is_response and 100 <= (response.status_code or 0) < 200:
-                    response = await self._await_response(
-                        _matches_message_response(expected_cseq), timeout=timeout
-                    )
-                return response
 
             await self._send_request("MESSAGE", target, headers, body)
             self._cseq += 1
@@ -1099,3 +1421,118 @@ class IntercomDialer:
             if frame.status_code is not None and frame.status_code >= 300:
                 raise RuntimeError(f"MESSAGE rejected: {frame.start_line}")
             return frame
+
+    @staticmethod
+    def _same_door(left: Door, right: Door) -> bool:
+        """Compare two dialog targets without relying on display names."""
+        if left.station_id and right.station_id:
+            return left.station_id == right.station_id
+        return left.address == right.address
+
+    async def _reset_uncertain_unlock_serialized(self) -> None:
+        """Drop an uncertain outbound transaction before another action."""
+        async with self._lock:
+            await self._reset_connection_locked()
+
+    @staticmethod
+    async def _shield_cleanup(awaitable: Awaitable[None], *, name: str) -> None:
+        """Finish SIP cleanup even when the caller is being cancelled."""
+        cleanup = asyncio.create_task(awaitable, name=name)
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
+    async def unlock_door(
+        self,
+        door: Door,
+        body: str,
+        *,
+        timeout: float = 5.0,
+    ) -> bool:
+        """Operate one M22401 door without retrying an uncertain command."""
+        body = str(body)
+        if not body or len(body) > 64 or "\r" in body or "\n" in body:
+            raise ValueError("invalid SIP MESSAGE body")
+
+        async with self._dialog_action_lock:
+            active = self.active_call
+            if active is not None:
+                if not self._same_door(active.door, door):
+                    _LOGGER.warning(
+                        "[abb] refusing unlock for %s while outbound call to %s "
+                        "is active",
+                        door.name,
+                        active.door.name,
+                    )
+                    return False
+                frame = await self._send_active_message_serialized(
+                    body,
+                    timeout=timeout,
+                    call_id=active.call_id,
+                )
+                return frame is not None and 200 <= (frame.status_code or 0) < 300
+
+            await self.ensure_connected()
+            audio_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            video_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            call: CallState | None = None
+            try:
+                audio_sock.bind((self.media_ip, 0))
+                video_sock.bind((self.media_ip, 0))
+                call = await self._dial_serialized(
+                    door,
+                    audio_port=audio_sock.getsockname()[1],
+                    video_port=video_sock.getsockname()[1],
+                    retry_on_connection_loss=False,
+                )
+                frame = await self._send_active_message_serialized(
+                    body,
+                    timeout=timeout,
+                    call_id=call.call_id,
+                )
+                return frame is not None and 200 <= (frame.status_code or 0) < 300
+            except asyncio.CancelledError:
+                if call is None:
+                    await self._shield_cleanup(
+                        self._reset_uncertain_unlock_serialized(),
+                        name="abb_cancelled_unlock_reset",
+                    )
+                raise
+            except Exception:
+                if call is None:
+                    await self._shield_cleanup(
+                        self._reset_uncertain_unlock_serialized(),
+                        name="abb_failed_unlock_reset",
+                    )
+                raise
+            finally:
+                if call is not None:
+                    try:
+                        await self._shield_cleanup(
+                            self._hangup_serialized(call_id=call.call_id),
+                            name="abb_unlock_dialog_cleanup",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.warning(
+                            "[abb] unlock teardown failed for %s: %s",
+                            door.name,
+                            err,
+                        )
+                        try:
+                            await self._shield_cleanup(
+                                self._reset_uncertain_unlock_serialized(),
+                                name="abb_unlock_teardown_reset",
+                            )
+                        except Exception as reset_err:  # noqa: BLE001
+                            _LOGGER.debug(
+                                "[abb] reset after unlock teardown failed for "
+                                "%s: %s",
+                                door.name,
+                                reset_err,
+                            )
+                audio_sock.close()
+                video_sock.close()

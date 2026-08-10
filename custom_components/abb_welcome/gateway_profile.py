@@ -29,6 +29,7 @@ class GatewayCapability(str, Enum):
     VIDEO_STREAM = "video_stream"
     TALKBACK = "talkback"
     UNLOCK = "unlock"
+    CONFIGURABLE_UNLOCK_STRATEGY = "configurable_unlock_strategy"
     PICKUP_CONTROL = "pickup_control"
     DOOR_REFRESH = "door_refresh"
     INVITE_DOOR_DISCOVERY = "invite_door_discovery"
@@ -132,6 +133,7 @@ class GatewayRuntimeFactory:
     listener_port: int
     listener_transport: str
     create_legacy_sip_client: bool
+    create_outbound_dialer: bool
 
     def create(
         self,
@@ -147,6 +149,27 @@ class GatewayRuntimeFactory:
             coordinator=coordinator,
             unlock_adapter=create_unlock_adapter(profile),
             sip_client=sip_client,
+        )
+
+    def create_intercom_dialer(
+        self,
+        *,
+        host: str,
+        username: str,
+        password: str,
+        domain: str,
+    ) -> Any | None:
+        """Build the profile-selected shared outbound SIP transport."""
+        if not self.create_outbound_dialer:
+            return None
+        from .intercom_dialer import IntercomDialer
+
+        return IntercomDialer(
+            host=host,
+            username=username,
+            password=password,
+            domain=domain,
+            port=self.listener_port,
         )
 
 
@@ -184,6 +207,10 @@ class GatewayProfile:
             raise ValueError("video capability and media profile disagree")
         if self.supports(GatewayCapability.TALKBACK) and self.media_profile is None:
             raise ValueError("talkback requires a media profile")
+        if self.supports(
+            GatewayCapability.CONFIGURABLE_UNLOCK_STRATEGY
+        ) and not self.supports(GatewayCapability.UNLOCK):
+            raise ValueError("configurable unlock strategy requires unlock")
 
     def supports(self, capability: GatewayCapability) -> bool:
         """Return whether this profile exposes ``capability``."""
@@ -206,6 +233,7 @@ _MRANGE_PROFILE = GatewayProfile(
             GatewayCapability.VIDEO_STREAM,
             GatewayCapability.TALKBACK,
             GatewayCapability.UNLOCK,
+            GatewayCapability.CONFIGURABLE_UNLOCK_STRATEGY,
             GatewayCapability.PICKUP_CONTROL,
             GatewayCapability.DOOR_REFRESH,
         }
@@ -233,6 +261,7 @@ _MRANGE_PROFILE = GatewayProfile(
         listener_port=5061,
         listener_transport="tls",
         create_legacy_sip_client=True,
+        create_outbound_dialer=True,
     ),
     door_provider=DoorProviderFactory(learn_from_invite=False),
     unlock_adapter=UnlockAdapterType.MRANGE_SIP,
@@ -262,6 +291,7 @@ _M22401_PROFILE = GatewayProfile(
             GatewayCapability.REALTIME_RING,
             GatewayCapability.VIDEO_STREAM,
             GatewayCapability.TALKBACK,
+            GatewayCapability.UNLOCK,
             GatewayCapability.PICKUP_CONTROL,
             GatewayCapability.INVITE_DOOR_DISCOVERY,
             GatewayCapability.PANEL_AUDIO_DIAGNOSTIC,
@@ -290,9 +320,10 @@ _M22401_PROFILE = GatewayProfile(
         listener_port=5061,
         listener_transport="tls",
         create_legacy_sip_client=False,
+        create_outbound_dialer=True,
     ),
     door_provider=DoorProviderFactory(learn_from_invite=True),
-    unlock_adapter=UnlockAdapterType.UNAVAILABLE,
+    unlock_adapter=UnlockAdapterType.M22401_DIALOG,
     media_profile=MediaProfile(
         key="m22401_h264_pcma",
         audio_clock_rate=8000,

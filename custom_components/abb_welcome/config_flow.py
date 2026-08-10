@@ -815,7 +815,9 @@ class ABBWelcomeOptionsFlow(OptionsFlow):
             self._entry.options.get(CONF_PANEL_AUDIO, DEFAULT_PANEL_AUDIO)
         )
         fields: dict[vol.Marker, object] = {}
-        if self._profile.supports(GatewayCapability.UNLOCK):
+        if self._profile.supports(
+            GatewayCapability.CONFIGURABLE_UNLOCK_STRATEGY
+        ):
             fields[
                 vol.Required(CONF_UNLOCK_STRATEGY, default=current)
             ] = selector.SelectSelector(

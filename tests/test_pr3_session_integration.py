@@ -1226,6 +1226,9 @@ def test_mrange_ignores_legacy_panel_audio_false_and_keeps_rtsp_audio(
             def __init__(self, *, host: str, **_kwargs: object) -> None:
                 self.host = host
 
+            def set_camera_count_callback(self, callback: object) -> None:
+                self.camera_count_callback = callback
+
             async def close(self) -> None:
                 return None
 
@@ -1237,7 +1240,6 @@ def test_mrange_ignores_legacy_panel_audio_false_and_keeps_rtsp_audio(
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-        monkeypatch.setattr(camera, "IntercomDialer", _SetupDialer)
         monkeypatch.setattr(camera, "RtspServer", _SetupRtspServer)
         monkeypatch.setattr(
             camera.ABBWelcomeCamera,
@@ -1263,7 +1265,7 @@ def test_mrange_ignores_legacy_panel_audio_false_and_keeps_rtsp_audio(
         )
         runtime = types.SimpleNamespace(
             talkback_lease=gateway_runtime.TalkbackLease(),
-            intercom_dialer=None,
+            intercom_dialer=_SetupDialer(host="192.0.2.1"),
         )
         entry_data = {
             "gateway_profile": profile,
@@ -1298,7 +1300,7 @@ def test_mrange_ignores_legacy_panel_audio_false_and_keeps_rtsp_audio(
         assert len(entities) == 1
         coordinator = entities[0]._coordinator
         assert coordinator.panel_audio is True
-        assert len(unload_callbacks) == 2
+        assert unload_callbacks == []
 
         client = _FakeRtspSession()
         coordinator._add_rtsp_play_session(client)

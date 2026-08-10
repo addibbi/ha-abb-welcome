@@ -365,6 +365,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if sip_client is not None:
         entry_data["sip_client"] = sip_client
 
+    intercom_dialer = None
+    if has_sip_credentials:
+        intercom_dialer = profile.runtime_factory.create_intercom_dialer(
+            host=str(gw_ip),
+            username=str(sip_user),
+            password=str(sip_pass),
+            domain=str(sip_domain),
+        )
+    if intercom_dialer is not None:
+        runtime.intercom_dialer = intercom_dialer
+        entry_data["intercom_dialer"] = intercom_dialer
+
+        async def _close_runtime_media(*_args) -> None:
+            for stream_coordinator in list(
+                entry_data.get("stream_coordinators", {}).values()
+            ):
+                try:
+                    await stream_coordinator.force_close()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "[abb] stream cleanup during unload failed: %s",
+                        err,
+                    )
+            await intercom_dialer.close()
+
+        entry.async_on_unload(_close_runtime_media)
+
     allowed_door_sources = frozenset()
     if profile.door_provider.learn_from_invite:
         allowed_door_sources = await hass.async_add_executor_job(
@@ -505,7 +532,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # actual station being viewed.  Prefer the active/pending
             # surveillance target owned by IntercomDialer; fall back to
             # From/request URI only when there is no call context available.
-            dialer = entry_data.get("intercom_dialer")
+            dialer = runtime.intercom_dialer
             call_target = getattr(dialer, "camera_count_target", None)
             door_handler = entry_data.get("camera_count_door_handler")
             if call_target is not None and callable(door_handler):

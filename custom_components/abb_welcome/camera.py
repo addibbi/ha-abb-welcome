@@ -783,21 +783,69 @@ class StationStreamCoordinator:
             stats["ignore_reason"] = "diagnostic_tone_active"
             return stats
         stats = self.session.feed_talkback_pcm16le(pcm)
-        if int(stats.get("queued_frames_now", 0) or 0) > 0:
-            token = self._talkback_watchdog_token
-            owner = self._talkback_watchdog_owner
-            if (
-                token is not None
-                and owner == session_id
-                and self._talkback_lease.owns_token(self, session_id, token)
-            ):
-                self._arm_talkback_watchdog(
-                    session_id=session_id,
-                    token=token,
-                    timeout=_TALKBACK_INACTIVITY_TIMEOUT,
-                )
+        self._rearm_talkback_watchdog_from_stats(stats, session_id)
         stats["owner"] = self.talkback_owner
         return stats
+
+    def feed_talkback_pcma(
+        self,
+        pcma: bytes,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """Lazy-acquire talkback and queue an ONVIF PCMA payload."""
+        session_id = str(session_id or "").strip()
+        started_here = False
+        if not self._talkback_lease.owns(self, session_id):
+            if self._talkback_lease.active:
+                stats = self.talkback_stats()
+                stats.update(
+                    {
+                        "queued_frames_now": 0,
+                        "ignored": True,
+                        "ignore_reason": "talkback_session_owner_mismatch",
+                    }
+                )
+                return stats
+            if not self.session.talkback_ready:
+                return {
+                    "active": False,
+                    "talking": False,
+                    "queued_frames_now": 0,
+                    "ignored": True,
+                    "ignore_reason": "talkback_not_ready",
+                    "owner": "",
+                }
+            self.start_talkback(session_id)
+            started_here = True
+        try:
+            stats = self.session.feed_talkback_pcma(pcma)
+        except Exception:
+            if started_here:
+                self.stop_talkback(session_id)
+            raise
+        self._rearm_talkback_watchdog_from_stats(stats, session_id)
+        stats["owner"] = self.talkback_owner
+        return stats
+
+    def _rearm_talkback_watchdog_from_stats(
+        self,
+        stats: dict[str, Any],
+        session_id: str,
+    ) -> None:
+        if int(stats.get("queued_frames_now", 0) or 0) <= 0:
+            return
+        token = self._talkback_watchdog_token
+        owner = self._talkback_watchdog_owner
+        if (
+            token is not None
+            and owner == session_id
+            and self._talkback_lease.owns_token(self, session_id, token)
+        ):
+            self._arm_talkback_watchdog(
+                session_id=session_id,
+                token=token,
+                timeout=_TALKBACK_INACTIVITY_TIMEOUT,
+            )
 
     async def send_talkback_tone(
         self,
@@ -880,6 +928,11 @@ class ABBWelcomeCamera(Camera):
             on_describe=self._on_rtsp_describe,
             on_play=self._on_rtsp_play,
             on_teardown=self._on_rtsp_teardown,
+            on_backchannel=(
+                self._on_rtsp_backchannel
+                if profile.supports(GatewayCapability.ONVIF_BACKCHANNEL)
+                else None
+            ),
         )
 
         # WebRTC session bookkeeping (one Go2RtcWsClient per HA frontend
@@ -943,6 +996,9 @@ class ABBWelcomeCamera(Camera):
             # The owner is an unguessable capability token used by the public
             # talkback services.  Never publish it through entity state.
             "talkback_owned": self._coordinator.talkback_owned,
+            "onvif_backchannel": self._profile.supports(
+                GatewayCapability.ONVIF_BACKCHANNEL
+            ),
             "camera_count": self._camera_count,
             "camera_interface": self._camera_count > 1,
         }
@@ -1279,8 +1335,28 @@ class ABBWelcomeCamera(Camera):
             self._rtsp.session_count,
             self._coordinator.active,
         )
+        if sess.has_backchannel:
+            self._coordinator.stop_talkback(
+                self._onvif_talkback_session_id(sess)
+            )
         self._coordinator.detach_rtsp_session(sess)
         self.async_write_ha_state()
+
+    def _on_rtsp_backchannel(self, sess: RtspSession, pcma: bytes) -> None:
+        """Feed one validated ONVIF PCMA payload into common talkback."""
+        if not self._stream_allowed():
+            return
+        stats = self._coordinator.feed_talkback_pcma(
+            pcma,
+            self._onvif_talkback_session_id(sess),
+        )
+        if not stats.get("ignored"):
+            self.async_write_ha_state()
+
+    @staticmethod
+    def _onvif_talkback_session_id(sess: RtspSession) -> str:
+        """Return the private owner id for one RTSP connection."""
+        return f"onvif:{sess.session_id}"
 
     # ------------------------------------------------------------------ #
     # stream_source for non-WebRTC consumers                             #

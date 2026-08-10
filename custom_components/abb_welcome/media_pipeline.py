@@ -280,6 +280,7 @@ class _PCMATalkSender:
         self.talking = False
         self._marker_next = False
         self._pcm_buffer = bytearray()
+        self._pcma_buffer = bytearray()
         self._queued_pcma: deque[bytes] = deque()
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
@@ -325,6 +326,7 @@ class _PCMATalkSender:
         self._marker_next = False
         self._pcm_ready.clear()
         self._pcm_buffer.clear()
+        self._pcma_buffer.clear()
         self._queued_pcma.clear()
 
     async def drain(self, timeout: float = 1.0) -> None:
@@ -350,6 +352,26 @@ class _PCMATalkSender:
         if queued:
             # Starting talkback alone must never emit RTP. Wake the sender only
             # after the owner supplied at least one complete PCM frame.
+            self._pcm_ready.set()
+        return queued
+
+    def feed_pcma(self, pcma: bytes) -> int:
+        """Queue already encoded G.711 A-law samples from an RTSP backchannel."""
+        if not self.talking:
+            return 0
+        self._pcma_buffer.extend(pcma)
+        frame_bytes = self.samples_per_packet
+        queued = 0
+        while len(self._pcma_buffer) >= frame_bytes:
+            frame = bytes(self._pcma_buffer[:frame_bytes])
+            del self._pcma_buffer[:frame_bytes]
+            self._queued_pcma.append(frame)
+            self.frames_received += 1
+            queued += 1
+            while len(self._queued_pcma) > self.max_queue_frames:
+                self._queued_pcma.popleft()
+                self.dropped_frames += 1
+        if queued:
             self._pcm_ready.set()
         return queued
 
@@ -1482,6 +1504,16 @@ class StreamSession:
         if sender is None or not sender.active:
             raise RuntimeError("talkback is not ready; open the camera stream first")
         queued = sender.feed_pcm16le(pcm)
+        stats = sender.stats()
+        stats["queued_frames_now"] = queued
+        return stats
+
+    def feed_talkback_pcma(self, pcma: bytes) -> dict[str, Any]:
+        """Queue already encoded PCMA from a negotiated ONVIF backchannel."""
+        sender = self._talk_sender
+        if sender is None or not sender.active:
+            raise RuntimeError("talkback is not ready; open the camera stream first")
+        queued = sender.feed_pcma(pcma)
         stats = sender.stats()
         stats["queued_frames_now"] = queued
         return stats

@@ -44,6 +44,9 @@ VIDEO_RTP_CHANNEL: Final = 0
 VIDEO_RTCP_CHANNEL: Final = 1
 AUDIO_RTP_CHANNEL: Final = 2
 AUDIO_RTCP_CHANNEL: Final = 3
+BACKCHANNEL_RTP_CHANNEL: Final = 4
+BACKCHANNEL_RTCP_CHANNEL: Final = 5
+ONVIF_BACKCHANNEL_REQUIRE: Final = "www.onvif.org/ver20/backchannel"
 
 _USER_AGENT = "ABB-Welcome-HA-RTSP-Server/1.0"
 
@@ -56,6 +59,14 @@ _USER_AGENT = "ABB-Welcome-HA-RTSP-Server/1.0"
 _MAX_WRITE_BUFFER_BYTES = 4 * 1024 * 1024
 
 
+@dataclass(frozen=True, slots=True)
+class _InterleavedFrame:
+    """One RTP/RTCP frame received on the RTSP TCP connection."""
+
+    channel: int
+    payload: bytes
+
+
 @dataclass
 class RtspSession:
     """Per-client state passed back to the camera entity."""
@@ -65,6 +76,8 @@ class RtspSession:
     write_lock: asyncio.Lock
     video_channels: tuple[int, int] | None = None
     audio_channels: tuple[int, int] | None = None
+    backchannel_channels: tuple[int, int] | None = None
+    backchannel_negotiated: bool = False
     playing: bool = False
     overflow_drops: int = 0
 
@@ -78,24 +91,39 @@ class RtspSession:
         """Return whether SETUP negotiated the audio track."""
         return self.audio_channels is not None
 
+    @property
+    def has_backchannel(self) -> bool:
+        """Return whether SETUP negotiated the client-to-server audio track."""
+        return self.backchannel_channels is not None
+
     def bind_track(self, track: str, channels: tuple[int, int]) -> bool:
         """Bind one media track to a validated RTP/RTCP channel pair."""
         if (
-            track not in {"video", "audio"}
+            track not in {"video", "audio", "backchannel"}
             or channels[0] == channels[1]
             or any(channel < 0 or channel > 0xFF for channel in channels)
         ):
             return False
-        current = self.video_channels if track == "video" else self.audio_channels
+        current = {
+            "video": self.video_channels,
+            "audio": self.audio_channels,
+            "backchannel": self.backchannel_channels,
+        }[track]
         if current is not None:
             return current == channels
-        other = self.audio_channels if track == "video" else self.video_channels
-        if other is not None and set(channels) & set(other):
-            return False
+        for other in (
+            self.video_channels,
+            self.audio_channels,
+            self.backchannel_channels,
+        ):
+            if other is not None and set(channels) & set(other):
+                return False
         if track == "video":
             self.video_channels = channels
-        else:
+        elif track == "audio":
             self.audio_channels = channels
+        else:
+            self.backchannel_channels = channels
         return True
 
     def push_video_rtp(self, rtp_data: bytes) -> bool:
@@ -171,11 +199,13 @@ class RtspServer:
         on_describe: Callable[[], Awaitable[str | None]],
         on_play: Callable[[RtspSession], Awaitable[None]],
         on_teardown: Callable[[RtspSession], Awaitable[None]],
+        on_backchannel: Callable[[RtspSession, bytes], None] | None = None,
     ) -> None:
         self._host = host
         self._on_describe = on_describe
         self._on_play = on_play
         self._on_teardown = on_teardown
+        self._on_backchannel = on_backchannel
         self._server: asyncio.base_events.Server | None = None
         self._port: int = 0
         self._next_session = 1
@@ -225,17 +255,60 @@ class RtspServer:
         write_lock = asyncio.Lock()
         session_id: str | None = None
         play_task: asyncio.Task[None] | None = None
+        backchannel_negotiated = False
         try:
             while True:
-                request = await self._read_request(reader)
-                if request is None:
+                item = await self._read_request(reader)
+                if item is None:
                     break
-                method, url, headers, body = request
+                if isinstance(item, _InterleavedFrame):
+                    if session_id is not None:
+                        sess = self._sessions.get(session_id)
+                        if sess is not None:
+                            self._handle_backchannel_frame(sess, item)
+                    continue
+                method, url, headers, body = item
                 cseq = headers.get("cseq", "0")
                 _LOGGER.debug(
                     "[abb-rtsp] %s %s %s (CSeq=%s)",
                     peer, method, url, cseq,
                 )
+
+                required_options = self._required_options(headers)
+                unsupported_options = [
+                    option
+                    for option in required_options
+                    if option != ONVIF_BACKCHANNEL_REQUIRE
+                    or self._on_backchannel is None
+                ]
+                if unsupported_options:
+                    await self._send_response(
+                        writer,
+                        write_lock,
+                        551,
+                        "Option Not Supported",
+                        {
+                            "CSeq": cseq,
+                            "Unsupported": ", ".join(unsupported_options),
+                        },
+                    )
+                    continue
+                requires_backchannel = (
+                    ONVIF_BACKCHANNEL_REQUIRE in required_options
+                )
+                if (
+                    method != "DESCRIBE"
+                    and requires_backchannel
+                    and not backchannel_negotiated
+                ):
+                    await self._send_response(
+                        writer,
+                        write_lock,
+                        455,
+                        "Method Not Valid in This State",
+                        {"CSeq": cseq},
+                    )
+                    continue
 
                 if method == "OPTIONS":
                     await self._send_response(
@@ -252,6 +325,17 @@ class RtspServer:
                             {"CSeq": cseq},
                         )
                         continue
+                    if requires_backchannel:
+                        sdp = self._with_onvif_backchannel(sdp)
+                        if sdp is None:
+                            await self._send_response(
+                                writer,
+                                write_lock,
+                                500,
+                                "Internal Server Error",
+                                {"CSeq": cseq},
+                            )
+                            continue
                     base = url if url.endswith("/") else url + "/"
                     _LOGGER.info(
                         "[abb-rtsp] DESCRIBE response (CSeq=%s, base=%s):\n%s",
@@ -266,6 +350,12 @@ class RtspServer:
                         },
                         body=sdp.encode("utf-8"),
                     )
+                    if requires_backchannel:
+                        backchannel_negotiated = True
+                        if session_id is not None:
+                            sess = self._sessions.get(session_id)
+                            if sess is not None:
+                                sess.backchannel_negotiated = True
                     continue
 
                 if method == "SETUP":
@@ -300,9 +390,27 @@ class RtspServer:
                             session_id="",
                             writer=writer,
                             write_lock=write_lock,
+                            backchannel_negotiated=backchannel_negotiated,
                         )
                     )
-                    track = self._track_from_url(url, sess)
+                    if (
+                        self._on_backchannel is not None
+                        and self._is_backchannel_url(url)
+                        and not backchannel_negotiated
+                    ):
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            455,
+                            "Method Not Valid in This State",
+                            {"CSeq": cseq},
+                        )
+                        continue
+                    track = self._track_from_url(
+                        url,
+                        sess,
+                        allow_backchannel=backchannel_negotiated,
+                    )
                     if track is None:
                         await self._send_response(
                             writer,
@@ -507,6 +615,124 @@ class RtspServer:
         return headers["session"].split(";", 1)[0].strip()
 
     @staticmethod
+    def _required_options(headers: dict[str, str]) -> tuple[str, ...]:
+        """Parse exact RTSP Require option tags, preserving their order."""
+        raw = headers.get("require", "")
+        return tuple(option.strip() for option in raw.split(",") if option.strip())
+
+    @staticmethod
+    def _with_onvif_backchannel(sdp: str) -> str | None:
+        """Advertise ONVIF receive tracks plus one PCMA send track."""
+        normalized = sdp.replace("\r\n", "\n").replace("\r", "\n")
+        lines = normalized.split("\n")
+        while lines and not lines[-1]:
+            lines.pop()
+        if not any(line.startswith("m=") for line in lines):
+            return None
+        if any(line.lower() == "a=control:trackid=2" for line in lines):
+            return None
+
+        augmented: list[str] = []
+        in_media = False
+        has_direction = False
+        for line in lines:
+            if line.startswith("m="):
+                if in_media and not has_direction:
+                    augmented.append("a=recvonly")
+                in_media = True
+                has_direction = False
+            elif in_media and line.lower() in {
+                "a=sendrecv",
+                "a=sendonly",
+                "a=recvonly",
+                "a=inactive",
+            }:
+                # The integration owns the base SDP and all existing tracks
+                # flow server-to-client. Replace any stale direction rather
+                # than advertising an ambiguous ONVIF contract.
+                continue
+            augmented.append(line)
+        if in_media:
+            augmented.append("a=recvonly")
+        augmented.extend(
+            [
+                "m=audio 0 RTP/AVP 8",
+                "a=rtpmap:8 PCMA/8000",
+                "a=control:trackID=2",
+                "a=sendonly",
+                "",
+            ]
+        )
+        return "\r\n".join(augmented) + "\r\n"
+
+    @staticmethod
+    def _is_backchannel_url(url: str) -> bool:
+        """Return whether an explicit control URL targets trackID 2."""
+        lowered = url.lower()
+        matches = re.findall(
+            r"(?:^|[/;?&])trackid=(\d+)(?:$|[/;?&])",
+            url,
+            flags=re.IGNORECASE,
+        )
+        return (
+            len(matches) == 1
+            and lowered.count("trackid") == 1
+            and matches[0] == "2"
+        )
+
+    def _handle_backchannel_frame(
+        self,
+        sess: RtspSession,
+        frame: _InterleavedFrame,
+    ) -> None:
+        """Validate and publish one negotiated PCMA RTP frame."""
+        channels = sess.backchannel_channels
+        if (
+            self._on_backchannel is None
+            or not sess.backchannel_negotiated
+            or not sess.playing
+            or channels is None
+            or frame.channel != channels[0]
+        ):
+            return
+        payload = self._pcma_rtp_payload(frame.payload)
+        if payload is None:
+            return
+        try:
+            self._on_backchannel(sess, payload)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "[abb-rtsp] backchannel frame rejected session=%s: %s",
+                sess.session_id,
+                err,
+            )
+
+    @staticmethod
+    def _pcma_rtp_payload(packet: bytes) -> bytes | None:
+        """Extract PT8 PCMA from variable-header RTP, fail closed."""
+        if len(packet) < 12 or packet[0] >> 6 != 2:
+            return None
+        if packet[1] & 0x7F != 8:
+            return None
+        offset = 12 + ((packet[0] & 0x0F) * 4)
+        if len(packet) < offset:
+            return None
+        if packet[0] & 0x10:
+            if len(packet) < offset + 4:
+                return None
+            words = struct.unpack_from("!H", packet, offset + 2)[0]
+            offset += 4 + (words * 4)
+            if len(packet) < offset:
+                return None
+        end = len(packet)
+        if packet[0] & 0x20:
+            padding = packet[-1]
+            if padding == 0 or padding > end - offset:
+                return None
+            end -= padding
+        return packet[offset:end] or None
+
+    @staticmethod
     def _has_interleaved_parameter(transport: str) -> bool:
         """Return whether Transport explicitly declares interleaved channels."""
         return any(
@@ -530,7 +756,12 @@ class RtspServer:
         return int(match.group(1)), int(match.group(2))
 
     @staticmethod
-    def _track_from_url(url: str, sess: RtspSession) -> str | None:
+    def _track_from_url(
+        url: str,
+        sess: RtspSession,
+        *,
+        allow_backchannel: bool = False,
+    ) -> str | None:
         """Resolve the SDP media track, with a safe SETUP-order fallback."""
         lowered = url.lower()
         matches = re.findall(
@@ -549,6 +780,8 @@ class RtspServer:
                 return "video"
             if track_id == 1:
                 return "audio"
+            if track_id == 2 and allow_backchannel:
+                return "backchannel"
             return None
         path = urlsplit(url).path.rstrip("/")
         control_name = path.rsplit("/", 1)[-1].lower() if path else ""
@@ -567,30 +800,49 @@ class RtspServer:
     @staticmethod
     def _default_channels(track: str, sess: RtspSession) -> tuple[int, int]:
         """Choose non-conflicting channels when SETUP omits interleaved."""
-        preferred = (
-            (VIDEO_RTP_CHANNEL, VIDEO_RTCP_CHANNEL)
-            if track == "video"
-            else (AUDIO_RTP_CHANNEL, AUDIO_RTCP_CHANNEL)
-        )
-        other = sess.audio_channels if track == "video" else sess.video_channels
-        if other is None or not set(preferred) & set(other):
+        preferred = {
+            "video": (VIDEO_RTP_CHANNEL, VIDEO_RTCP_CHANNEL),
+            "audio": (AUDIO_RTP_CHANNEL, AUDIO_RTCP_CHANNEL),
+            "backchannel": (
+                BACKCHANNEL_RTP_CHANNEL,
+                BACKCHANNEL_RTCP_CHANNEL,
+            ),
+        }[track]
+        occupied = set()
+        for channels in (
+            sess.video_channels,
+            sess.audio_channels,
+            sess.backchannel_channels,
+        ):
+            if channels is not None:
+                occupied.update(channels)
+        if not set(preferred) & occupied:
             return preferred
         for rtp_channel in range(0, 0xFF, 2):
             candidate = (rtp_channel, rtp_channel + 1)
-            if not set(candidate) & set(other):
+            if not set(candidate) & occupied:
                 return candidate
         raise RuntimeError("no RTSP interleaved channel pair available")
 
     @staticmethod
     async def _read_request(
         reader: asyncio.StreamReader,
-    ) -> tuple[str, str, dict[str, str], bytes] | None:
+    ) -> tuple[str, str, dict[str, str], bytes] | _InterleavedFrame | None:
         head = bytearray()
+        first = await reader.read(1)
+        if not first:
+            return None
+        if first == b"$":
+            channel_and_length = await reader.readexactly(3)
+            channel, length = struct.unpack("!BH", channel_and_length)
+            return _InterleavedFrame(
+                channel=channel,
+                payload=await reader.readexactly(length),
+            )
+        head.extend(first)
         while True:
             line = await reader.readline()
             if not line:
-                if not head:
-                    return None
                 raise asyncio.IncompleteReadError(bytes(head), None)
             head.extend(line)
             if line in (b"\r\n", b"\n"):
@@ -606,7 +858,12 @@ class RtspServer:
         for line in lines[1:]:
             if ":" in line:
                 k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+                key = k.strip().lower()
+                value = v.strip()
+                if key in headers:
+                    headers[key] = f"{headers[key]}, {value}"
+                else:
+                    headers[key] = value
         cl = int(headers.get("content-length", "0"))
         body = await reader.readexactly(cl) if cl else b""
         return method, url, headers, body

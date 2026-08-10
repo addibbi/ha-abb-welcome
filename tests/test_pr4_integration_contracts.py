@@ -373,6 +373,7 @@ def _load_camera_for_reuse_contract() -> types.ModuleType:
 
     class GatewayCapability(str, Enum):
         VIDEO_STREAM = "video_stream"
+        ONVIF_BACKCHANNEL = "onvif_backchannel"
         PANEL_AUDIO_DIAGNOSTIC = "panel_audio_diagnostic"
         REDACT_CLOUD_IDENTIFIERS = "redact_cloud_identifiers"
 

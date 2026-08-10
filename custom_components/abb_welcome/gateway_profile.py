@@ -207,6 +207,10 @@ class GatewayProfile:
             raise ValueError("video capability and media profile disagree")
         if self.supports(GatewayCapability.TALKBACK) and self.media_profile is None:
             raise ValueError("talkback requires a media profile")
+        if self.supports(GatewayCapability.ONVIF_BACKCHANNEL) and not self.supports(
+            GatewayCapability.TALKBACK
+        ):
+            raise ValueError("ONVIF backchannel requires talkback")
         if self.supports(
             GatewayCapability.CONFIGURABLE_UNLOCK_STRATEGY
         ) and not self.supports(GatewayCapability.UNLOCK):
@@ -232,6 +236,7 @@ _MRANGE_PROFILE = GatewayProfile(
             GatewayCapability.REALTIME_RING,
             GatewayCapability.VIDEO_STREAM,
             GatewayCapability.TALKBACK,
+            GatewayCapability.ONVIF_BACKCHANNEL,
             GatewayCapability.UNLOCK,
             GatewayCapability.CONFIGURABLE_UNLOCK_STRATEGY,
             GatewayCapability.PICKUP_CONTROL,
@@ -291,6 +296,7 @@ _M22401_PROFILE = GatewayProfile(
             GatewayCapability.REALTIME_RING,
             GatewayCapability.VIDEO_STREAM,
             GatewayCapability.TALKBACK,
+            GatewayCapability.ONVIF_BACKCHANNEL,
             GatewayCapability.UNLOCK,
             GatewayCapability.PICKUP_CONTROL,
             GatewayCapability.INVITE_DOOR_DISCOVERY,

@@ -419,6 +419,53 @@ After camera entities load, HA fires `abb_welcome_discovery_changed` with the
 current proxy host, port, running state, and change reason. The Scrypted plugin
 uses that event to refresh its station list and RTSP URLs.
 
+## ONVIF RTSP Backchannel
+
+The LAN RTSP endpoint also exposes an optional PCMA/G.711 A-law backchannel
+following the [ONVIF Streaming 22.06 specification][onvif-streaming]. A client
+negotiates it with `Require: www.onvif.org/ver20/backchannel` on `DESCRIBE`.
+Unsupported `Require` tags fail closed with RTSP `551`; a backchannel track
+cannot be set up on a connection that did not complete that negotiation.
+
+Current [go2rtc RTSP client behavior][go2rtc-rtsp-client] sends the ONVIF
+`Require` tag on `DESCRIBE` but does not repeat it on later requests. The server
+therefore remembers a successful negotiation for that connection and accepts
+the omission on its matching `SETUP`, `PLAY`, and `TEARDOWN`. If a go2rtc source
+has fragment options that override its defaults, request the backchannel
+explicitly:
+
+```yaml
+streams:
+  abb_front_door: rtsp://home-assistant.local:18556/abb_100000001#backchannel=1
+```
+
+Protocol checklist:
+
+| Step | Contract |
+|---|---|
+| `DESCRIBE` | Requires the exact ONVIF tag and advertises normal server-to-client tracks as `a=recvonly`, plus one PCMA/8000 client-to-server track as `a=sendonly`. |
+| `SETUP` | Accepts only the advertised backchannel control URI and validated, non-overlapping TCP interleaved channels after negotiation. |
+| `PLAY` | Returns `200` before accepting media; `PLAY` itself sends no audio to the ABB device. |
+| RTP | The first valid PCMA packet acquires the same single-owner talkback adapter used by `abb_welcome.talk_*`; wrong channels, payload types, malformed RTP, and stale owners are rejected. |
+| `TEARDOWN` / disconnect | Stops talkback and releases ownership idempotently; an inactivity watchdog performs the same cleanup for an abandoned client. |
+
+This keeps the media leg silent while idle: negotiation, `SETUP`, and `PLAY`
+never generate panel-bound RTP. The endpoint is intended for a trusted LAN and
+does not add Internet-facing authentication; do not expose it through a router
+or public reverse proxy. Its narrow codec, channel and ownership checks reduce
+accidental or stale audio injection, but do not turn an untrusted LAN into a
+safe boundary.
+
+The backchannel design also credits the prior protocol observations discussed
+in [upstream issue #18][issue-18]. Once this PR is installed,
+[Advanced Camera Card v8][advanced-camera-card-v8] can be evaluated as an
+optional ONVIF/go2rtc frontend. It is not a drop-in replacement for the bundled
+ABB card: it does not call `abb_welcome.talk_*` or manage the ABB SIP call,
+stream-arm, and unlock lifecycle. No physical microphone, panel, or lock action
+was used to claim this protocol support. The RTSP negotiation was smoke-tested
+offline over loopback with go2rtc v1.9.14; device-side talkback remains a
+separate hardware verification gate.
+
 ## Services
 
 - `abb_welcome.refresh_doors` - re-read outdoor stations from the gateway admin
@@ -558,3 +605,6 @@ MIT - see [LICENSE](LICENSE).
 [scrypted-bridge]: https://github.com/rankjie/abb-ha-doorbell
 [asiersan-fork]: https://github.com/asiersan/ha-abb-welcome
 [issue-18]: https://github.com/rankjie/ha-abb-welcome/issues/18
+[onvif-streaming]: https://www.onvif.org/specs/2206/ONVIF-Streaming-Spec-v2206.pdf
+[go2rtc-rtsp-client]: https://github.com/AlexxIT/go2rtc/blob/c245815e75e2a5fd60b4290f12bfc04e55a984d3/pkg/rtsp/client.go
+[advanced-camera-card-v8]: https://github.com/dermotduffy/advanced-camera-card/releases/tag/v8.0.0-rc.3

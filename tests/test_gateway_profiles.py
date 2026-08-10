@@ -70,6 +70,7 @@ def test_m22401_profile_exposes_verified_runtime_capabilities() -> None:
             gateway_profile.GatewayCapability.REALTIME_RING,
             gateway_profile.GatewayCapability.VIDEO_STREAM,
             gateway_profile.GatewayCapability.TALKBACK,
+            gateway_profile.GatewayCapability.ONVIF_BACKCHANNEL,
             gateway_profile.GatewayCapability.UNLOCK,
             gateway_profile.GatewayCapability.PICKUP_CONTROL,
             gateway_profile.GatewayCapability.INVITE_DOOR_DISCOVERY,
@@ -149,6 +150,14 @@ def test_supports_matches_capability_membership() -> None:
         assert profile.supports(capability) is (
             capability in profile.capabilities
         )
+
+
+@pytest.mark.parametrize("kind", [MRANGE_KIND, M22401_KIND])
+def test_both_media_profiles_expose_the_onvif_backchannel(kind: str) -> None:
+    profile = gateway_profile.get_gateway_profile(kind)
+
+    assert profile.supports(gateway_profile.GatewayCapability.TALKBACK)
+    assert profile.supports(gateway_profile.GatewayCapability.ONVIF_BACKCHANNEL)
 
 
 @pytest.mark.parametrize(

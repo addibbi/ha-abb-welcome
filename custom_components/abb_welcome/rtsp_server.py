@@ -19,7 +19,7 @@ Because we're the *server* (and go2rtc is the *client*), there's no
 publisher/consumer split or self-loop in go2rtc — the standard
 ``rtsp://`` source path works as designed.
 
-Channel allocation:
+Default channel allocation (the client can negotiate different values):
 
 * video RTP  → channel 0
 * video RTCP → channel 1
@@ -36,6 +36,7 @@ import struct
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import urlsplit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,10 +63,64 @@ class RtspSession:
     session_id: str
     writer: asyncio.StreamWriter
     write_lock: asyncio.Lock
-    has_video: bool = False
-    has_audio: bool = False
+    video_channels: tuple[int, int] | None = None
+    audio_channels: tuple[int, int] | None = None
     playing: bool = False
     overflow_drops: int = 0
+
+    @property
+    def has_video(self) -> bool:
+        """Return whether SETUP negotiated the video track."""
+        return self.video_channels is not None
+
+    @property
+    def has_audio(self) -> bool:
+        """Return whether SETUP negotiated the audio track."""
+        return self.audio_channels is not None
+
+    def bind_track(self, track: str, channels: tuple[int, int]) -> bool:
+        """Bind one media track to a validated RTP/RTCP channel pair."""
+        if (
+            track not in {"video", "audio"}
+            or channels[0] == channels[1]
+            or any(channel < 0 or channel > 0xFF for channel in channels)
+        ):
+            return False
+        current = self.video_channels if track == "video" else self.audio_channels
+        if current is not None:
+            return current == channels
+        other = self.audio_channels if track == "video" else self.video_channels
+        if other is not None and set(channels) & set(other):
+            return False
+        if track == "video":
+            self.video_channels = channels
+        else:
+            self.audio_channels = channels
+        return True
+
+    def push_video_rtp(self, rtp_data: bytes) -> bool:
+        """Send video RTP on the negotiated video channel."""
+        if self.video_channels is None:
+            return True
+        return self.push_rtp(self.video_channels[0], rtp_data)
+
+    def push_audio_rtp(self, rtp_data: bytes) -> bool:
+        """Send audio RTP on the negotiated audio channel."""
+        if self.audio_channels is None:
+            return True
+        return self.push_rtp(self.audio_channels[0], rtp_data)
+
+    def push_video_rtcp(self, rtcp_data: bytes) -> bool:
+        """Send video RTCP on the negotiated video RTCP channel."""
+        if self.video_channels is None:
+            return True
+        return self.push_rtp(self.video_channels[1], rtcp_data)
+
+    def push_audio_rtcp(self, rtcp_data: bytes) -> bool:
+        """Send audio RTCP on the negotiated audio RTCP channel."""
+        if self.audio_channels is None:
+            return True
+        return self.push_rtp(self.audio_channels[1], rtcp_data)
 
     def close(self) -> None:
         """Close this RTSP client connection."""
@@ -169,6 +224,7 @@ class RtspServer:
         _LOGGER.info("[abb-rtsp] %s connected", peer)
         write_lock = asyncio.Lock()
         session_id: str | None = None
+        play_task: asyncio.Task[None] | None = None
         try:
             while True:
                 request = await self._read_request(reader)
@@ -213,42 +269,81 @@ class RtspServer:
                     continue
 
                 if method == "SETUP":
+                    request_session_id = self._request_session_id(headers)
+                    if (
+                        (session_id is None and request_session_id is not None)
+                        or (
+                            session_id is not None
+                            and request_session_id != session_id
+                        )
+                    ):
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            454,
+                            "Session Not Found",
+                            {"CSeq": cseq},
+                        )
+                        continue
                     transport = headers.get("transport", "")
-                    if "RTP/AVP/TCP" not in transport:
+                    if not self._is_tcp_interleaved_transport(transport):
                         # We only support TCP-interleaved transport.
                         await self._send_response(
                             writer, write_lock, 461, "Unsupported Transport",
                             {"CSeq": cseq},
                         )
                         continue
-                    interleaved = self._parse_interleaved(transport)
-                    if session_id is None:
-                        session_id = f"{self._next_session:08x}"
-                        self._next_session += 1
-                        sess = RtspSession(
-                            session_id=session_id,
+                    sess = (
+                        self._sessions[session_id]
+                        if session_id is not None
+                        else RtspSession(
+                            session_id="",
                             writer=writer,
                             write_lock=write_lock,
                         )
+                    )
+                    track = self._track_from_url(url, sess)
+                    if track is None:
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            459,
+                            "Aggregate Operation Not Allowed",
+                            {"CSeq": cseq},
+                        )
+                        continue
+                    interleaved = self._parse_interleaved(transport)
+                    if self._has_interleaved_parameter(transport) and interleaved is None:
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            461,
+                            "Unsupported Transport",
+                            {"CSeq": cseq},
+                        )
+                        continue
+                    if interleaved is None:
+                        interleaved = self._default_channels(track, sess)
+                    if not sess.bind_track(track, interleaved):
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            461,
+                            "Unsupported Transport",
+                            {"CSeq": cseq},
+                        )
+                        continue
+                    # Do not publish a session until both the control URL and
+                    # transport have been validated and the track is bound.
+                    # Otherwise a malformed first SETUP followed by PLAY can
+                    # open the upstream intercom without any usable media.
+                    if session_id is None:
+                        session_id = f"{self._next_session:08x}"
+                        self._next_session += 1
+                        sess.session_id = session_id
                         self._sessions[session_id] = sess
-                    else:
-                        sess = self._sessions[session_id]
-                    if interleaved == (VIDEO_RTP_CHANNEL, VIDEO_RTCP_CHANNEL):
-                        sess.has_video = True
-                    elif interleaved == (AUDIO_RTP_CHANNEL, AUDIO_RTCP_CHANNEL):
-                        sess.has_audio = True
-                    else:
-                        # Map to whichever track we haven't bound yet —
-                        # makes us forgiving when go2rtc picks its own
-                        # channels.
-                        if not sess.has_video:
-                            sess.has_video = True
-                        elif not sess.has_audio:
-                            sess.has_audio = True
                     transport_resp = transport.split(";", 1)[0] + ";unicast;" + (
                         f"interleaved={interleaved[0]}-{interleaved[1]}"
-                        if interleaved
-                        else "interleaved=0-1"
                     )
                     await self._send_response(
                         writer, write_lock, 200, "OK",
@@ -260,20 +355,34 @@ class RtspServer:
                     )
                     _LOGGER.info(
                         "[abb-rtsp] SETUP peer=%s session=%s cseq=%s "
-                        "interleaved=%s has_video=%s has_audio=%s",
-                        peer, session_id, cseq, interleaved,
+                        "track=%s interleaved=%s has_video=%s has_audio=%s",
+                        peer, session_id, cseq, track, interleaved,
                         sess.has_video, sess.has_audio,
                     )
                     continue
 
                 if method == "PLAY":
-                    if session_id is None or session_id not in self._sessions:
+                    if (
+                        session_id is None
+                        or session_id not in self._sessions
+                        or self._request_session_id(headers) != session_id
+                    ):
                         await self._send_response(
                             writer, write_lock, 454, "Session Not Found",
                             {"CSeq": cseq},
                         )
                         continue
                     sess = self._sessions[session_id]
+                    if not (sess.has_video or sess.has_audio):
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            455,
+                            "Method Not Valid in This State",
+                            {"CSeq": cseq, "Session": session_id},
+                        )
+                        continue
+                    already_playing = sess.playing
                     sess.playing = True
                     await self._send_response(
                         writer, write_lock, 200, "OK",
@@ -284,15 +393,30 @@ class RtspServer:
                         "has_video=%s has_audio=%s",
                         peer, session_id, cseq, sess.has_video, sess.has_audio,
                     )
-                    try:
-                        await self._on_play(sess)
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.exception(
-                            "[abb-rtsp] on_play raised: %s", err
+                    if not already_playing:
+                        # Dial/accept can take seconds.  Keep the RTSP control
+                        # loop responsive so EOF or TEARDOWN can cancel a
+                        # pending upstream call before it opens late.
+                        play_task = asyncio.create_task(
+                            self._run_on_play(sess),
+                            name=f"abb-rtsp-play-{session_id}",
                         )
                     continue
 
                 if method == "TEARDOWN":
+                    if (
+                        session_id is None
+                        or session_id not in self._sessions
+                        or self._request_session_id(headers) != session_id
+                    ):
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            454,
+                            "Session Not Found",
+                            {"CSeq": cseq},
+                        )
+                        continue
                     _LOGGER.info(
                         "[abb-rtsp] TEARDOWN peer=%s session=%s cseq=%s",
                         peer, session_id or "", cseq,
@@ -304,9 +428,27 @@ class RtspServer:
                     break
 
                 if method == "GET_PARAMETER":
+                    if (
+                        session_id is not None
+                        and self._request_session_id(headers) != session_id
+                    ):
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            454,
+                            "Session Not Found",
+                            {"CSeq": cseq},
+                        )
+                        continue
+                    response_headers = {"CSeq": cseq}
+                    if session_id is not None:
+                        response_headers["Session"] = session_id
                     await self._send_response(
-                        writer, write_lock, 200, "OK",
-                        {"CSeq": cseq, "Session": session_id or ""},
+                        writer,
+                        write_lock,
+                        200,
+                        "OK",
+                        response_headers,
                     )
                     continue
 
@@ -319,6 +461,13 @@ class RtspServer:
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception("[abb-rtsp] connection error: %s", err)
         finally:
+            if play_task is not None:
+                if not play_task.done():
+                    play_task.cancel()
+                try:
+                    await play_task
+                except asyncio.CancelledError:
+                    pass
             sess = self._sessions.pop(session_id, None) if session_id else None
             if sess is not None:
                 try:
@@ -332,12 +481,105 @@ class RtspServer:
                 pass
             _LOGGER.info("[abb-rtsp] %s disconnected", peer)
 
+    async def _run_on_play(self, sess: RtspSession) -> None:
+        """Run the upstream media attach without blocking RTSP control."""
+        try:
+            await self._on_play(sess)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.exception("[abb-rtsp] on_play raised: %s", err)
+
+    @staticmethod
+    def _is_tcp_interleaved_transport(transport: str) -> bool:
+        """Accept one exact RTP-over-RTSP/TCP transport alternative."""
+        alternatives = [part.strip() for part in transport.split(",") if part.strip()]
+        if len(alternatives) != 1:
+            return False
+        protocol = alternatives[0].split(";", 1)[0].strip().upper()
+        return protocol == "RTP/AVP/TCP"
+
+    @staticmethod
+    def _request_session_id(headers: dict[str, str]) -> str | None:
+        """Return the exact RTSP session token, or ``None`` when absent."""
+        if "session" not in headers:
+            return None
+        return headers["session"].split(";", 1)[0].strip()
+
+    @staticmethod
+    def _has_interleaved_parameter(transport: str) -> bool:
+        """Return whether Transport explicitly declares interleaved channels."""
+        return any(
+            part.partition("=")[0].strip().lower() == "interleaved"
+            for part in transport.split(";")[1:]
+        )
+
     @staticmethod
     def _parse_interleaved(transport: str) -> tuple[int, int] | None:
-        m = re.search(r"interleaved=(\d+)-(\d+)", transport)
-        if not m:
+        values = [
+            value.strip()
+            for part in transport.split(";")[1:]
+            for key, separator, value in [part.partition("=")]
+            if separator and key.strip().lower() == "interleaved"
+        ]
+        if len(values) != 1:
             return None
-        return int(m.group(1)), int(m.group(2))
+        match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", values[0])
+        if match is None:
+            return None
+        return int(match.group(1)), int(match.group(2))
+
+    @staticmethod
+    def _track_from_url(url: str, sess: RtspSession) -> str | None:
+        """Resolve the SDP media track, with a safe SETUP-order fallback."""
+        lowered = url.lower()
+        matches = re.findall(
+            r"(?:^|[/;?&])trackid=(\d+)(?:$|[/;?&])",
+            url,
+            flags=re.IGNORECASE,
+        )
+        if "trackid" in lowered:
+            # Any explicit but malformed, duplicated, or unsupported control
+            # token is terminal. It must never fall through to SETUP-order
+            # inference (for example trackID=999x becoming the video track).
+            if len(matches) != 1 or lowered.count("trackid") != 1:
+                return None
+            track_id = int(matches[0])
+            if track_id == 0:
+                return "video"
+            if track_id == 1:
+                return "audio"
+            return None
+        path = urlsplit(url).path.rstrip("/")
+        control_name = path.rsplit("/", 1)[-1].lower() if path else ""
+        if control_name == "video":
+            return "video"
+        if control_name == "audio":
+            return "audio"
+        if control_name:
+            return None
+        if not sess.has_video:
+            return "video"
+        if not sess.has_audio:
+            return "audio"
+        return None
+
+    @staticmethod
+    def _default_channels(track: str, sess: RtspSession) -> tuple[int, int]:
+        """Choose non-conflicting channels when SETUP omits interleaved."""
+        preferred = (
+            (VIDEO_RTP_CHANNEL, VIDEO_RTCP_CHANNEL)
+            if track == "video"
+            else (AUDIO_RTP_CHANNEL, AUDIO_RTCP_CHANNEL)
+        )
+        other = sess.audio_channels if track == "video" else sess.video_channels
+        if other is None or not set(preferred) & set(other):
+            return preferred
+        for rtp_channel in range(0, 0xFF, 2):
+            candidate = (rtp_channel, rtp_channel + 1)
+            if not set(candidate) & set(other):
+                return candidate
+        raise RuntimeError("no RTSP interleaved channel pair available")
 
     @staticmethod
     async def _read_request(

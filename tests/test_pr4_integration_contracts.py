@@ -179,6 +179,7 @@ def _load_integration_for_setup_contract() -> types.ModuleType:
             arm=lambda *_args, **_kwargs: None,
             disarm=lambda *_args, **_kwargs: None,
             is_pickup_allowed=lambda *_args, **_kwargs: False,
+            release_manual_arm=lambda *_args, **_kwargs: False,
             set_pickup_allowed=lambda *_args, **_kwargs: None,
         ),
         f"{package_name}.text": _module(
@@ -648,6 +649,7 @@ def test_unlock_button_delegates_only_to_entry_runtime() -> None:
 
     asyncio.run(button.async_setup_entry(hass, entry, entities.extend))
     assert len(entities) == 1
+    assert entities[0]._attr_extra_state_attributes == {"station_id": "door-1"}
     entities[0].hass = hass
     asyncio.run(entities[0].async_press())
 

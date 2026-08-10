@@ -33,6 +33,9 @@ def install_stubs() -> None:
     sys.modules["voluptuous"] = vol
 
     homeassistant = types.ModuleType("homeassistant")
+    components = types.ModuleType("homeassistant.components")
+    frontend = types.ModuleType("homeassistant.components.frontend")
+    http = types.ModuleType("homeassistant.components.http")
     config_entries = types.ModuleType("homeassistant.config_entries")
     core = types.ModuleType("homeassistant.core")
     helpers = types.ModuleType("homeassistant.helpers")
@@ -89,6 +92,12 @@ def install_stubs() -> None:
     class OptionsFlow:
         pass
 
+    class StaticPathConfig:
+        def __init__(self, url_path, path, cache_headers):
+            self.url_path = url_path
+            self.path = path
+            self.cache_headers = cache_headers
+
     class TextSelectorType:
         PASSWORD = "password"
 
@@ -111,10 +120,18 @@ def install_stubs() -> None:
     config_entries.ConfigFlowResult = dict
     config_entries.OptionsFlow = OptionsFlow
     core.callback = lambda func: func
+    frontend.add_extra_js_url = lambda *_args, **_kwargs: None
+    frontend.remove_extra_js_url = lambda *_args, **_kwargs: None
+    http.StaticPathConfig = StaticPathConfig
+    components.frontend = frontend
+    components.http = http
     helpers.selector = selector
     helpers.device_registry = device_registry
 
     sys.modules["homeassistant"] = homeassistant
+    sys.modules["homeassistant.components"] = components
+    sys.modules["homeassistant.components.frontend"] = frontend
+    sys.modules["homeassistant.components.http"] = http
     sys.modules["homeassistant.config_entries"] = config_entries
     sys.modules["homeassistant.core"] = core
     sys.modules["homeassistant.helpers"] = helpers

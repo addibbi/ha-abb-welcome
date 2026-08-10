@@ -333,11 +333,64 @@ are mainly intended for the Scrypted plugin.
 
 The audio format for `talk_pcm16le` is base64-encoded 8 kHz mono signed 16-bit
 little-endian PCM. HA converts it to continuous PCMA/G.711 A-law RTP on the
-active call's audio leg. Idle talkback sends no RTP audio, and voice
-frames are queued into the same RTP sequence.
+active call's audio leg. Idle talkback sends no RTP audio; `talk_start` alone
+also remains silent until the first complete PCM frame arrives. Voice frames
+then continue in the same RTP sequence until `talk_stop`.
 
 Scrypted assigns a per-client `talkback_session_id` so stale clients cannot stop
 or overwrite a newer microphone session.
+
+## ABB Welcome Intercom Card
+
+The integration ships a Lovelace card for the complete intercom flow. The
+module is registered automatically when the first ABB Welcome config entry
+loads; no HACS frontend resource is normally required. Home Assistant versions
+with dynamic frontend removal also unregister it when the last entry unloads;
+older supported cores keep the inert module route until restart.
+
+Minimal configuration:
+
+```yaml
+type: custom:abb-welcome-intercom-card
+camera: camera.front_door
+```
+
+The card discovers the matching ring sensor and unlock button from Home
+Assistant's standard entity/device registries. They can also be selected
+explicitly:
+
+```yaml
+type: custom:abb-welcome-intercom-card
+camera: camera.front_door
+ring_sensor: binary_sensor.intercom_ringing
+unlock_button: button.front_door
+name: Front door
+```
+
+Behavior and safety invariants:
+
+- At rest the card renders a neutral placeholder: it does not start WebRTC,
+  arm streaming, request the microphone, or show a potentially stale snapshot.
+- **Live** resolves the camera's config entry and station id, then arms only
+  that exact target. Missing or ambiguous ownership fails closed. Stop and
+  lifecycle cleanup release only that card's owner token, so a stale release
+  cannot disarm a ring or a newer card session.
+- Street audio starts muted and can be enabled explicitly with the speaker
+  control. **Hold to talk** owns one `talkback_session_id`, buffers the first
+  words while `talk_start` completes, and always stops on release, disconnect,
+  focus loss, page hide, config change, or card removal. The browser microphone
+  track is released immediately after every hold; a backend first-frame and
+  inactivity watchdog also expires abandoned talkback ownership.
+- **Unlock** requires an inline two-step confirmation and presses the standard
+  Home Assistant button exactly once. A timeout or uncertain result is never
+  retried by the card.
+- Ring indication is filtered by the selected station, so multiple door cards
+  under one gateway do not all present the same ring.
+
+The frontend contains no gateway-model branches: MRANGE and M22401-W use the
+same camera, ring, button, and public `abb_welcome.talk_*` contracts. MRANGE
+compatibility is covered by offline contract tests; this work did not perform a
+new MRANGE hardware stream, microphone, or unlock action.
 
 ## Scrypted RTSP Endpoint
 

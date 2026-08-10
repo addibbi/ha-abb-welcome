@@ -1007,6 +1007,12 @@ class _FakeRtspSession:
         self.packets.append((channel, packet))
         return True
 
+    def push_video_rtp(self, packet: bytes) -> bool:
+        return self.push_rtp(0, packet)
+
+    def push_audio_rtp(self, packet: bytes) -> bool:
+        return self.push_rtp(2, packet)
+
     def close(self) -> None:
         self.close_calls += 1
 
@@ -1178,12 +1184,17 @@ def _load_camera_for_contract_tests() -> types.ModuleType:
 camera = _load_camera_for_contract_tests()
 
 
-def _coordinator(*, panel_audio: bool) -> object:
+def _coordinator(
+    *,
+    panel_audio: bool,
+    samples_per_packet: int = 80,
+    packets_per_second: int = 100,
+) -> object:
     profile = gateway_profile.MediaProfile(
         key="m22401-test",
         audio_clock_rate=8000,
-        samples_per_packet=80,
-        packets_per_second=100,
+        samples_per_packet=samples_per_packet,
+        packets_per_second=packets_per_second,
     )
     return camera.StationStreamCoordinator(
         hass=_FakeHass(),
@@ -1199,23 +1210,30 @@ def _coordinator(*, panel_audio: bool) -> object:
 
 
 def test_panel_audio_kill_switch_filters_only_inbound_audio() -> None:
-    coordinator = _coordinator(panel_audio=False)
-    client = _FakeRtspSession()
-    coordinator._add_rtsp_play_session(client)
+    async def _exercise() -> None:
+        coordinator = _coordinator(panel_audio=False)
+        client = _FakeRtspSession()
+        coordinator._add_rtsp_play_session(client)
 
-    coordinator._forward_audio(b"audio-from-panel")
-    coordinator._forward_video(b"video-from-panel")
-    started = coordinator.start_talkback("card-session")
-    fed = coordinator.feed_talkback_pcm16le(b"\x00\x00" * 80, "card-session")
-    stopped = coordinator.stop_talkback("card-session")
+        coordinator._forward_audio(b"audio-from-panel")
+        coordinator._forward_video(b"video-from-panel")
+        started = coordinator.start_talkback("card-session")
+        fed = coordinator.feed_talkback_pcm16le(
+            b"\x00\x00" * 80,
+            "card-session",
+        )
+        stopped = coordinator.stop_talkback("card-session")
 
-    assert client.packets == [(0, b"video-from-panel")]
-    assert started["owner"] == "card-session"
-    assert fed["queued_frames_now"] == 1
-    assert coordinator.session.feed_calls == [b"\x00\x00" * 80]
-    assert stopped["owner"] == ""
-    assert coordinator.session.start_calls == 1
-    assert coordinator.session.stop_calls == 1
+        assert client.packets == [(0, b"video-from-panel")]
+        assert started["owner"] == "card-session"
+        assert fed["queued_frames_now"] == 1
+        assert coordinator.session.feed_calls == [b"\x00\x00" * 80]
+        assert stopped["owner"] == ""
+        assert coordinator.session.start_calls == 1
+        assert coordinator.session.stop_calls == 1
+        await asyncio.sleep(0)
+
+    asyncio.run(_exercise())
 
 
 def test_mrange_ignores_legacy_panel_audio_false_and_keeps_rtsp_audio(
@@ -1390,6 +1408,116 @@ def test_force_close_releases_talkback_owner_idempotently() -> None:
     asyncio.run(_exercise_force_close_releases_owner_idempotently())
 
 
+@pytest.mark.parametrize(
+    ("samples_per_packet", "packets_per_second"),
+    [(80, 100), (160, 50)],
+    ids=("m22401", "mrange"),
+)
+def test_talkback_first_frame_watchdog_stops_and_releases_every_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    samples_per_packet: int,
+    packets_per_second: int,
+) -> None:
+    async def _exercise() -> None:
+        coordinator = _coordinator(
+            panel_audio=True,
+            samples_per_packet=samples_per_packet,
+            packets_per_second=packets_per_second,
+        )
+        client = _FakeRtspSession()
+        coordinator._add_rtsp_play_session(client)
+        monkeypatch.setattr(camera, "_TALKBACK_FIRST_FRAME_TIMEOUT", 0.01)
+
+        coordinator.start_talkback("lost-browser")
+        await asyncio.sleep(0.03)
+
+        assert coordinator.session.stop_calls == 1
+        assert coordinator.talkback_owner == ""
+        assert coordinator._talkback_lease.active is False
+        assert coordinator.client_count == 1
+
+    asyncio.run(_exercise())
+
+
+def test_talkback_pcm_watchdog_expires_even_with_another_viewer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _exercise() -> None:
+        coordinator = _coordinator(panel_audio=True)
+        card_client = _FakeRtspSession("card")
+        other_viewer = _FakeRtspSession("other-viewer")
+        coordinator._add_rtsp_play_session(card_client)
+        coordinator._add_rtsp_play_session(other_viewer)
+        monkeypatch.setattr(camera, "_TALKBACK_FIRST_FRAME_TIMEOUT", 1.0)
+        monkeypatch.setattr(camera, "_TALKBACK_INACTIVITY_TIMEOUT", 0.01)
+
+        coordinator.start_talkback("lost-browser")
+        coordinator.feed_talkback_pcm16le(b"\x00\x00" * 80, "lost-browser")
+        coordinator.detach_rtsp_session(card_client)
+        await asyncio.sleep(0.03)
+
+        assert coordinator._rtsp_play_sessions == [other_viewer]
+        assert coordinator.session.stop_calls == 1
+        assert coordinator._talkback_lease.active is False
+
+    asyncio.run(_exercise())
+
+
+def test_last_rtsp_detach_stops_talkback_before_video_grace() -> None:
+    async def _exercise() -> None:
+        coordinator = _coordinator(panel_audio=True)
+        client = _FakeRtspSession()
+        coordinator._add_rtsp_play_session(client)
+        coordinator.start_talkback("card-session")
+        coordinator.feed_talkback_pcm16le(b"\x00\x00" * 80, "card-session")
+
+        coordinator.detach_rtsp_session(client)
+
+        assert coordinator.session.stop_calls == 1
+        assert coordinator._talkback_lease.active is False
+        assert coordinator._close_task is not None
+        assert coordinator._close_task.done() is False
+        coordinator._cancel_close_task()
+        await asyncio.sleep(0)
+
+    asyncio.run(_exercise())
+
+
+def test_stale_or_partial_pcm_watchdog_cannot_stop_fresh_audio() -> None:
+    async def _exercise() -> None:
+        coordinator = _coordinator(panel_audio=True)
+        coordinator.start_talkback("card-session")
+        stale_token = coordinator._talkback_watchdog_token
+        stale_nonce = coordinator._talkback_watchdog_nonce
+        assert stale_token is not None
+
+        coordinator.feed_talkback_pcm16le(b"\x00\x00" * 80, "card-session")
+        current_nonce = coordinator._talkback_watchdog_nonce
+        assert current_nonce != stale_nonce
+        await coordinator._talkback_watchdog(
+            session_id="card-session",
+            token=stale_token,
+            nonce=stale_nonce,
+            timeout=0,
+        )
+        assert coordinator.session.stop_calls == 0
+        assert coordinator._talkback_lease.owns(
+            coordinator,
+            "card-session",
+        )
+
+        coordinator.session.feed_talkback_pcm16le = lambda _pcm: {
+            "queued_frames_now": 0
+        }
+        coordinator.feed_talkback_pcm16le(b"\x00\x00", "card-session")
+        assert coordinator._talkback_watchdog_nonce == current_nonce
+
+        coordinator.stop_talkback("card-session")
+        await asyncio.sleep(0)
+
+    asyncio.run(_exercise())
+
+
 def test_new_attach_waits_for_cancelled_grace_close_and_reopens_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1464,29 +1592,37 @@ def test_new_attach_waits_for_cancelled_grace_close_and_reopens_session(
 
 
 def test_remote_end_closes_clients_and_releases_owner_idempotently() -> None:
-    coordinator = _coordinator(panel_audio=True)
-    client = _FakeRtspSession()
-    coordinator._add_rtsp_play_session(client)
-    coordinator.start_talkback("card-session")
+    async def _exercise() -> None:
+        coordinator = _coordinator(panel_audio=True)
+        client = _FakeRtspSession()
+        coordinator._add_rtsp_play_session(client)
+        coordinator.start_talkback("card-session")
 
-    coordinator._on_gateway_call_ended("call-1", "remote_bye")
-    coordinator._on_gateway_call_ended("call-1", "remote_bye")
+        coordinator._on_gateway_call_ended("call-1", "remote_bye")
+        coordinator._on_gateway_call_ended("call-1", "remote_bye")
 
-    assert client.close_calls == 1
-    assert coordinator.session.handlers == (None, None)
-    assert coordinator.talkback_owner == ""
-    assert coordinator._talkback_lease.active is False
+        assert client.close_calls == 1
+        assert coordinator.session.handlers == (None, None)
+        assert coordinator.talkback_owner == ""
+        assert coordinator._talkback_lease.active is False
+        await asyncio.sleep(0)
+
+    asyncio.run(_exercise())
 
 
 def test_remote_end_releases_owner_even_without_rtsp_clients() -> None:
-    coordinator = _coordinator(panel_audio=True)
-    coordinator.start_talkback("service-session")
+    async def _exercise() -> None:
+        coordinator = _coordinator(panel_audio=True)
+        coordinator.start_talkback("service-session")
 
-    coordinator._on_gateway_call_ended("call-2", "remote_bye")
-    coordinator._on_gateway_call_ended("call-2", "remote_bye")
+        coordinator._on_gateway_call_ended("call-2", "remote_bye")
+        coordinator._on_gateway_call_ended("call-2", "remote_bye")
 
-    assert coordinator.talkback_owner == ""
-    assert coordinator._talkback_lease.active is False
+        assert coordinator.talkback_owner == ""
+        assert coordinator._talkback_lease.active is False
+        await asyncio.sleep(0)
+
+    asyncio.run(_exercise())
 
 
 def test_cancel_during_ack_cleans_listener_stream_and_rtsp_session(

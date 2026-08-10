@@ -42,23 +42,46 @@ arm_streaming:
   description: >-
     Arm ABB Welcome streaming for a short window. Supplying station_id restricts
     the armed window to that outdoor station so HomeKit/Scrypted snapshot probes
-    for other doorbells cannot start additional intercom calls.
+    for other doorbells cannot start additional intercom calls. A client can
+    supply owner_token when arming, then call the same service with release true
+    and the exact entry_id, station_id, and token to release only its own lease.
   fields:
     entry_id:
       name: Entry ID
-      description: Optional. Specific config-entry ID to arm. Defaults to all loaded entries.
+      description: >-
+        Specific config-entry ID to arm. Optional for legacy arm calls, which
+        default to all loaded entries; required when release is true.
       required: false
       selector:
         text:
     station_id:
       name: Station ID
-      description: Optional outdoor station id allowed to open a stream.
+      description: >-
+        Outdoor station id allowed to open a stream. Optional when arming;
+        required and matched exactly when release is true.
       required: false
       selector:
         text:
+    owner_token:
+      name: Owner token
+      description: >-
+        Optional opaque client lease token. Required when release is true; a
+        stale token cannot release a newer manual arm or an incoming ring arm.
+      required: false
+      selector:
+        text:
+    release:
+      name: Release owned arm
+      description: >-
+        Release instead of arm. Requires exact entry_id, station_id, and
+        owner_token; missing or stale ownership is an idempotent no-op.
+      default: false
+      required: false
+      selector:
+        boolean:
     duration:
       name: Duration
-      description: Armed window in seconds.
+      description: Armed window in seconds. Ignored when release is true.
       default: 180
       required: false
       selector:

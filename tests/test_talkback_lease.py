@@ -73,10 +73,13 @@ def test_stale_generation_cannot_release_reacquired_same_owner() -> None:
     holder = object()
 
     stale_token = lease.acquire(holder, "card-session")
+    assert lease.owns_token(holder, "card-session", stale_token)
     assert lease.release(holder, "card-session", token=stale_token)
 
     current_token = lease.acquire(holder, "card-session")
     assert current_token != stale_token
+    assert not lease.owns_token(holder, "card-session", stale_token)
+    assert lease.owns_token(holder, "card-session", current_token)
     assert not lease.release(holder, "card-session", token=stale_token)
     assert lease.active
     assert lease.owns(holder, "card-session")

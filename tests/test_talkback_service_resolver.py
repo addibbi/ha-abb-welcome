@@ -79,6 +79,7 @@ def _load_integration_init() -> types.ModuleType:
             arm=lambda *_args, **_kwargs: None,
             disarm=lambda *_args, **_kwargs: None,
             is_pickup_allowed=lambda *_args, **_kwargs: False,
+            release_manual_arm=lambda *_args, **_kwargs: False,
             set_pickup_allowed=lambda *_args, **_kwargs: None,
         ),
         f"{package_name}.text": _module(
@@ -268,3 +269,34 @@ def test_no_target_rejects_every_ambiguous_candidate_set(
 ) -> None:
     with pytest.raises(_HomeAssistantError, match="exactly one"):
         INTEGRATION._cameras_for_talk_service(_hass(*cameras), _call())
+
+
+def test_pcm_service_rejects_a_watchdog_expired_owner() -> None:
+    class _ExpiredCamera(_Camera):
+        async def async_talkback_pcm16le(
+            self,
+            _pcm: bytes,
+            _session_id: str,
+        ) -> dict[str, object]:
+            return {
+                "ignored": True,
+                "ignore_reason": "talkback_not_started",
+            }
+
+    camera = _ExpiredCamera("camera.front", ready=True)
+    hass = _hass(camera)
+    INTEGRATION._async_register_services(hass)
+    handler = hass.services.handlers[
+        (CONST.DOMAIN, INTEGRATION.SERVICE_TALK_PCM16LE)
+    ]
+
+    with pytest.raises(_HomeAssistantError, match="no longer active"):
+        asyncio.run(
+            handler(
+                _call(
+                    entity_id=camera.entity_id,
+                    talkback_session_id="expired-card-session",
+                    pcm16le="AAAAAA==",
+                )
+            )
+        )

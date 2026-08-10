@@ -90,6 +90,9 @@ class ABBWelcomeDoorButton(ButtonEntity):
         self._attr_name = door["name"]
         self._attr_unique_id = f"{gateway_uuid}_{_door_station_key(door)}"
         self._attr_device_info = gateway_device_info(gateway_uuid, profile)
+        self._attr_extra_state_attributes = {
+            "station_id": str(door.get("station_id", "")).strip()
+        }
 
     async def async_press(self) -> None:
         """Unlock the door."""

@@ -74,12 +74,7 @@ from .gateway_profile import GatewayCapability, GatewayProfile, MediaProfile
 from .gateway_runtime import GatewayRuntime, TalkbackLease
 from .intercom_dialer import Door, IntercomDialer
 from .media_pipeline import StreamSession
-from .rtsp_server import (
-    AUDIO_RTP_CHANNEL,
-    VIDEO_RTP_CHANNEL,
-    RtspServer,
-    RtspSession,
-)
+from .rtsp_server import RtspServer, RtspSession
 from .streaming_state import (
     get_state,
     is_armed,
@@ -93,6 +88,8 @@ _LOGGER = logging.getLogger(__name__)
 _GO2RTC_DOMAIN = "go2rtc"
 _REQUEST_TIMEOUT = ClientTimeout(total=10)
 _TEARDOWN_GRACE_SECONDS = 2.0
+_TALKBACK_FIRST_FRAME_TIMEOUT = 5.0
+_TALKBACK_INACTIVITY_TIMEOUT = 5.0
 
 
 def _safe_key(value: str) -> str:
@@ -377,6 +374,10 @@ class StationStreamCoordinator:
         self._rtsp_play_sessions: list[RtspSession] = []
         self._close_task: asyncio.Task | None = None
         self._tone_task: asyncio.Task | None = None
+        self._talkback_watchdog_task: asyncio.Task[None] | None = None
+        self._talkback_watchdog_nonce = 0
+        self._talkback_watchdog_token: int | None = None
+        self._talkback_watchdog_owner = ""
         self._state_callbacks: list[Callable[[], None]] = []
         self.session = StreamSession(
             dialer=dialer,
@@ -453,6 +454,91 @@ class StationStreamCoordinator:
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
             pass
 
+    def _cancel_talkback_watchdog(self) -> None:
+        """Invalidate every pending talkback expiry without awaiting it."""
+        self._talkback_watchdog_nonce += 1
+        task = self._talkback_watchdog_task
+        self._talkback_watchdog_task = None
+        self._talkback_watchdog_token = None
+        self._talkback_watchdog_owner = ""
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    def _arm_talkback_watchdog(
+        self,
+        *,
+        session_id: str,
+        token: int,
+        timeout: float,
+    ) -> None:
+        """Expire an owner that never supplies, or stops supplying, PCM."""
+        old_task = self._talkback_watchdog_task
+        if old_task is not None and old_task is not asyncio.current_task() and not old_task.done():
+            old_task.cancel()
+        self._talkback_watchdog_nonce += 1
+        nonce = self._talkback_watchdog_nonce
+        self._talkback_watchdog_token = token
+        self._talkback_watchdog_owner = session_id
+        watchdog = self._talkback_watchdog(
+            session_id=session_id,
+            token=token,
+            nonce=nonce,
+            timeout=timeout,
+        )
+        try:
+            self._talkback_watchdog_task = self.hass.async_create_background_task(
+                watchdog,
+                name=f"abb_talkback_watchdog_{self.door.station_id or 'station'}",
+            )
+        except Exception:
+            watchdog.close()
+            self._talkback_watchdog_task = None
+            self._talkback_watchdog_token = None
+            self._talkback_watchdog_owner = ""
+            raise
+
+    async def _talkback_watchdog(
+        self,
+        *,
+        session_id: str,
+        token: int,
+        nonce: int,
+        timeout: float,
+    ) -> None:
+        try:
+            await asyncio.sleep(timeout)
+        except asyncio.CancelledError:
+            return
+        if nonce != self._talkback_watchdog_nonce:
+            return
+        if not self._talkback_lease.owns_token(self, session_id, token):
+            return
+        # No await between the ABA-safe release and sender stop: a new owner
+        # cannot interleave and have its talkback stopped by this old timer.
+        if not self._talkback_lease.release(self, session_id, token=token):
+            return
+        self.session.stop_talkback()
+        if nonce == self._talkback_watchdog_nonce:
+            self._talkback_watchdog_task = None
+            self._talkback_watchdog_token = None
+            self._talkback_watchdog_owner = ""
+        _LOGGER.warning(
+            "[abb] talkback stopped after missing microphone audio station=%s",
+            self.door.station_id or self.door.address,
+        )
+        self._notify_state()
+
+    def _stop_owned_talkback_now(self) -> bool:
+        """Stop and release this coordinator's talkback without closing video."""
+        self._cancel_talkback_watchdog()
+        if not self._talkback_lease.held_by(self):
+            return False
+        # These calls are synchronous, so release-before-stop is atomic with
+        # respect to another event-loop task acquiring the entry-wide lease.
+        self._talkback_lease.release(self)
+        self.session.stop_talkback()
+        return True
+
     async def _close_session_to_completion(self) -> None:
         """Finish an in-progress media teardown before releasing its lock."""
         close_task = asyncio.create_task(
@@ -518,11 +604,15 @@ class StationStreamCoordinator:
             len(self._rtsp_play_sessions),
         )
         if not self._rtsp_play_sessions:
+            if self._tone_task is not None and not self._tone_task.done():
+                self._tone_task.cancel()
+            self._stop_owned_talkback_now()
             self.session.set_packet_handlers(on_video=None, on_audio=None)
             self._schedule_close()
         self._notify_state()
 
     def _on_gateway_call_ended(self, call_id: str, reason: str) -> None:
+        self._cancel_talkback_watchdog()
         tone_task = self._tone_task
         tone_active = tone_task is not None and not tone_task.done()
         if tone_active:
@@ -549,6 +639,7 @@ class StationStreamCoordinator:
 
     async def force_close(self) -> None:
         self._cancel_close_task()
+        self._cancel_talkback_watchdog()
         await self._cancel_tone_task()
         sessions = list(self._rtsp_play_sessions)
         self._rtsp_play_sessions = []
@@ -608,9 +699,10 @@ class StationStreamCoordinator:
 
     def _forward_video(self, packet: bytes) -> None:
         for client in list(self._rtsp_play_sessions):
-            if not client.push_rtp(VIDEO_RTP_CHANNEL, packet):
+            if not client.push_video_rtp(packet):
                 self._discard_rtsp_play_session(client)
         if not self._rtsp_play_sessions:
+            self._stop_owned_talkback_now()
             self.session.set_packet_handlers(on_video=None, on_audio=None)
             self._schedule_close()
             self._notify_state()
@@ -619,9 +711,10 @@ class StationStreamCoordinator:
         if not self.panel_audio:
             return
         for client in list(self._rtsp_play_sessions):
-            if not client.push_rtp(AUDIO_RTP_CHANNEL, packet):
+            if not client.push_audio_rtp(packet):
                 self._discard_rtsp_play_session(client)
         if not self._rtsp_play_sessions:
+            self._stop_owned_talkback_now()
             self.session.set_packet_handlers(on_video=None, on_audio=None)
             self._schedule_close()
             self._notify_state()
@@ -633,7 +726,13 @@ class StationStreamCoordinator:
         token = self._talkback_lease.acquire(self, session_id)
         try:
             stats = self.session.start_talkback()
+            self._arm_talkback_watchdog(
+                session_id=session_id,
+                token=token,
+                timeout=_TALKBACK_FIRST_FRAME_TIMEOUT,
+            )
         except Exception:
+            self.session.stop_talkback()
             self._talkback_lease.release(self, session_id, token=token)
             raise
         stats["owner"] = self.talkback_owner
@@ -647,6 +746,7 @@ class StationStreamCoordinator:
             stats["ignored"] = True
             stats["ignore_reason"] = "talkback_session_owner_mismatch"
             return stats
+        self._cancel_talkback_watchdog()
         if self._tone_task is not None and not self._tone_task.done():
             self._tone_task.cancel()
             stats = self.session.stop_talkback()
@@ -683,6 +783,19 @@ class StationStreamCoordinator:
             stats["ignore_reason"] = "diagnostic_tone_active"
             return stats
         stats = self.session.feed_talkback_pcm16le(pcm)
+        if int(stats.get("queued_frames_now", 0) or 0) > 0:
+            token = self._talkback_watchdog_token
+            owner = self._talkback_watchdog_owner
+            if (
+                token is not None
+                and owner == session_id
+                and self._talkback_lease.owns_token(self, session_id, token)
+            ):
+                self._arm_talkback_watchdog(
+                    session_id=session_id,
+                    token=token,
+                    timeout=_TALKBACK_INACTIVITY_TIMEOUT,
+                )
         stats["owner"] = self.talkback_owner
         return stats
 
@@ -797,6 +910,8 @@ class ABBWelcomeCamera(Camera):
         snapshot = self._station_screenshot()
         armed_state = get_state(self.hass, self._entry_id)
         attrs: dict[str, Any] = {
+            "config_entry_id": self._entry_id,
+            "station_id": self._station_id(),
             "go2rtc_stream": self._stream_name,
             "rtsp_url": self._rtsp.url if self._rtsp.port else "",
             "lan_rtsp_url": self._lan_rtsp_url(),
@@ -825,7 +940,9 @@ class ABBWelcomeCamera(Camera):
             "talkback_voice_packets": int(
                 talkback_stats.get("voice_packets", 0) or 0
             ),
-            "talkback_owner": talkback_stats.get("owner") or "",
+            # The owner is an unguessable capability token used by the public
+            # talkback services.  Never publish it through entity state.
+            "talkback_owned": self._coordinator.talkback_owned,
             "camera_count": self._camera_count,
             "camera_interface": self._camera_count > 1,
         }

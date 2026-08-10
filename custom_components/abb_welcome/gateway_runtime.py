@@ -57,6 +57,14 @@ class TalkbackLease:
         """Return whether this exact holder and owner hold the lease."""
         return self._holder is holder and self._owner == self.owner_key(session_id)
 
+    def owns_token(self, holder: object, session_id: str, token: int) -> bool:
+        """Return whether holder, owner and ABA generation still match."""
+        return (
+            self._holder is holder
+            and self._owner == self.owner_key(session_id)
+            and self._generation == token
+        )
+
     def owner_for(self, holder: object) -> str:
         """Return the public owner only when ``holder`` owns this lease."""
         return self.public_owner if self._holder is holder else ""

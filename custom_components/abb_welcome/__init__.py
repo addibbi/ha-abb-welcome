@@ -37,6 +37,7 @@ from .const import (
 )
 from .coordinator import ABBWelcomeCoordinator
 from .door_provider import DoorProvider
+from .frontend import async_register_frontend, async_unregister_frontend
 from .gateway_profile import (
     GatewayCapability,
     GatewayProfile,
@@ -61,6 +62,7 @@ from .streaming_state import (
     arm,
     disarm,
     is_pickup_allowed,
+    release_manual_arm,
     set_pickup_allowed,
 )
 from .text import decode_gateway_text, repair_utf8_mojibake
@@ -70,6 +72,13 @@ _LOGGER = logging.getLogger(__name__)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _redacted_talkback_stats(stats: object) -> object:
+    """Return diagnostic talkback stats without the session capability token."""
+    if not isinstance(stats, dict):
+        return stats
+    return {key: value for key, value in stats.items() if key != "owner"}
 
 
 def _header_value(headers: dict, name: str) -> str:
@@ -659,6 +668,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         port_changed=bool(entry_data.get("lan_rtsp_port_changed")),
     )
     _async_register_services(hass)
+    await async_register_frontend(hass, entry.entry_id)
     return True
 
 
@@ -1066,10 +1076,31 @@ def _async_register_services(hass: HomeAssistant) -> None:
     if not hass.services.has_service(DOMAIN, SERVICE_ARM_STREAMING):
 
         async def _arm_streaming(call: ServiceCall) -> None:
-            target_entry_id = call.data.get("entry_id")
+            target_entry_id = str(call.data.get("entry_id") or "").strip()
             station_id = str(call.data.get("station_id") or "").strip()
+            owner_token = str(call.data.get("owner_token") or "").strip()
+            if call.data.get("release") is True:
+                # A release must never fan out across config entries. Missing
+                # or stale ownership data is an idempotent fail-closed no-op.
+                entries = hass.data.get(DOMAIN, {})
+                if (
+                    not target_entry_id
+                    or not station_id
+                    or not owner_token
+                    or not isinstance(entries, dict)
+                    or target_entry_id not in entries
+                ):
+                    return
+                release_manual_arm(
+                    hass,
+                    target_entry_id,
+                    station_id=station_id,
+                    owner_token=owner_token,
+                )
+                return
+
             duration = float(call.data.get("duration") or MANUAL_ARM_SECONDS)
-            entry_ids = _service_entry_ids(hass, target_entry_id)
+            entry_ids = _service_entry_ids(hass, target_entry_id or None)
             for eid in entry_ids:
                 arm(
                     hass,
@@ -1077,6 +1108,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                     reason=ARM_REASON_MANUAL,
                     duration=duration,
                     station_id=station_id,
+                    owner_token=owner_token or None,
                 )
 
         hass.services.async_register(
@@ -1087,6 +1119,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 {
                     vol.Optional("entry_id"): str,
                     vol.Optional("station_id"): str,
+                    vol.Optional("owner_token"): str,
+                    vol.Optional("release", default=False): bool,
                     vol.Optional("duration"): vol.All(
                         vol.Coerce(float), vol.Range(min=5, max=600)
                     ),
@@ -1118,7 +1152,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 _LOGGER.info(
                     "[abb] talk_start target=%s stats=%s",
                     getattr(camera, "entity_id", "unknown"),
-                    stats,
+                    _redacted_talkback_stats(stats),
                 )
 
         hass.services.async_register(
@@ -1144,7 +1178,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 _LOGGER.info(
                     "[abb] talk_stop target=%s stats=%s",
                     getattr(camera, "entity_id", "unknown"),
-                    stats,
+                    _redacted_talkback_stats(stats),
                 )
 
         hass.services.async_register(
@@ -1176,11 +1210,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 if not callable(feed):
                     raise HomeAssistantError("Selected camera does not support talkback")
                 stats = await feed(pcm, talkback_session_id)
+                if isinstance(stats, dict) and stats.get("ignored"):
+                    raise HomeAssistantError(
+                        "Talkback session is no longer active"
+                    )
                 _LOGGER.debug(
                     "[abb] talk_pcm16le target=%s bytes=%d stats=%s",
                     getattr(camera, "entity_id", "unknown"),
                     len(pcm),
-                    stats,
+                    _redacted_talkback_stats(stats),
                 )
 
         hass.services.async_register(
@@ -1216,7 +1254,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 _LOGGER.info(
                     "[abb] talk_tone target=%s stats=%s",
                     getattr(camera, "entity_id", "unknown"),
-                    stats,
+                    _redacted_talkback_stats(stats),
                 )
 
         hass.services.async_register(
@@ -1271,6 +1309,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        await async_unregister_frontend(hass, entry.entry_id)
     return unload_ok
 
 

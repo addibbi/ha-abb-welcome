@@ -283,7 +283,7 @@ class _PCMATalkSender:
         self._queued_pcma: deque[bytes] = deque()
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
-        self._talk_started = asyncio.Event()
+        self._pcm_ready = asyncio.Event()
         self._talk_generation = 0
         self.packets_sent = 0
         self.bytes_sent = 0
@@ -318,13 +318,12 @@ class _PCMATalkSender:
         self._talk_generation += 1
         self.talking = True
         self._marker_next = True
-        self._talk_started.set()
 
     def stop_talk(self) -> None:
         self._talk_generation += 1
         self.talking = False
         self._marker_next = False
-        self._talk_started.clear()
+        self._pcm_ready.clear()
         self._pcm_buffer.clear()
         self._queued_pcma.clear()
 
@@ -348,14 +347,18 @@ class _PCMATalkSender:
             while len(self._queued_pcma) > self.max_queue_frames:
                 self._queued_pcma.popleft()
                 self.dropped_frames += 1
+        if queued:
+            # Starting talkback alone must never emit RTP. Wake the sender only
+            # after the owner supplied at least one complete PCM frame.
+            self._pcm_ready.set()
         return queued
 
     async def _loop(self) -> None:
         loop = asyncio.get_running_loop()
         next_at = loop.time()
         while not self._stop.is_set():
-            if not self.talking:
-                await self._talk_started.wait()
+            if not self.talking or not self._pcm_ready.is_set():
+                await self._pcm_ready.wait()
                 next_at = loop.time()
                 continue
 

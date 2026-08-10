@@ -57,6 +57,7 @@ class ArmedState:
     armed: bool = False
     reason: str = ""
     target_station_id: str = ""
+    owner_token: str = ""
     until_monotonic: float = 0.0
     auto_disarm_task: asyncio.Task | None = None
 
@@ -132,6 +133,7 @@ def arm(
     reason: str,
     duration: float,
     station_id: str | None = None,
+    owner_token: str | None = None,
 ) -> None:
     """Arm streaming for ``duration`` seconds; cancels any existing timer."""
     state = get_state(hass, entry_id)
@@ -142,6 +144,11 @@ def arm(
     state.armed = True
     state.reason = reason
     state.target_station_id = str(station_id or "").strip()
+    state.owner_token = (
+        str(owner_token or "").strip()
+        if reason == ARM_REASON_MANUAL
+        else ""
+    )
     state.until_monotonic = time.monotonic() + duration
 
     async def _auto_off() -> None:
@@ -157,6 +164,7 @@ def arm(
         cur.armed = False
         cur.reason = ""
         cur.target_station_id = ""
+        cur.owner_token = ""
         cur.until_monotonic = 0.0
         cur.auto_disarm_task = None
         async_dispatcher_send(hass, signal_armed_changed(entry_id))
@@ -177,18 +185,68 @@ def arm(
 
 
 @callback
+def release_manual_arm(
+    hass: HomeAssistant,
+    entry_id: str,
+    *,
+    station_id: str,
+    owner_token: str,
+) -> bool:
+    """Release exactly the manual arm lease owned by one card session.
+
+    This is intentionally fail-closed: release never creates entry state and
+    cannot affect ring arms, legacy tokenless arms, a newer owner, or another
+    station.  The boolean return is diagnostic; HA service calls remain
+    idempotent and expose no result payload.
+    """
+    entry_id = str(entry_id or "").strip()
+    station_id = str(station_id or "").strip()
+    owner_token = str(owner_token or "").strip()
+    if not entry_id or not station_id or not owner_token:
+        return False
+
+    entries = hass.data.get(DOMAIN)
+    if not isinstance(entries, dict):
+        return False
+    bucket = entries.get(entry_id)
+    if not isinstance(bucket, dict):
+        return False
+    state = bucket.get("armed_state")
+    if not isinstance(state, ArmedState):
+        return False
+    if (
+        not state.armed
+        or state.reason != ARM_REASON_MANUAL
+        or not state.owner_token
+        or state.owner_token != owner_token
+        or state.target_station_id != station_id
+    ):
+        return False
+
+    disarm(hass, entry_id)
+    _LOGGER.info(
+        "[abb] streaming manual lease released for entry %s station %s",
+        entry_id,
+        station_id,
+    )
+    return True
+
+
+@callback
 def disarm(hass: HomeAssistant, entry_id: str) -> None:
     """Force-disarm streaming."""
     state = get_state(hass, entry_id)
     if state.auto_disarm_task is not None and not state.auto_disarm_task.done():
         state.auto_disarm_task.cancel()
         state.auto_disarm_task = None
-    if not state.armed:
-        return
+    was_armed = state.armed
     state.armed = False
     state.reason = ""
     state.target_station_id = ""
+    state.owner_token = ""
     state.until_monotonic = 0.0
+    if not was_armed:
+        return
     async_dispatcher_send(hass, signal_armed_changed(entry_id))
     _LOGGER.info("[abb] streaming disarmed for entry %s", entry_id)
 
